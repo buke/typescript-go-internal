@@ -49,7 +49,9 @@ import "github.com/buke/typescript-go-internal/v7/pkg/ast"
 - 将 `github.com/microsoft/typescript-go/internal` 或 `github.com/microsoft/TypeScript/tsc/internal` 重写为 `<module>/pkg`
 - 规范化 `//go:generate` 指令
 - 复制 `microsoft/TypeScript/tsc/testdata` → `testdata`
+- 将 `go` 版本和共享依赖版本与上游对齐
 - 在生成前后运行 `go mod tidy`
+- TypeScript 7.1+ tag 的生成器改为在上游仓库根目录运行 `npx hereby`，同步时保留发版 tag 中已提交的生成文件
 - 运行 `scripts/post-sync.sh`，重新应用本地 harness 补丁（如稳定的 help 版本 padding）并刷新与版本相关的基线
 - 设置 `SYNC_POST=0` 可跳过 post-sync
 

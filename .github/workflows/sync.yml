@@ -109,7 +109,8 @@ jobs:
         if: steps.target.outputs.skip != 'true'
         uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # Use the target tag's compiler version. This repo's go.mod is updated later by the sync script.
+          go-version-file: microsoft/TypeScript/tsc/go.mod
           cache: true
 
       - name: Run sync script
@@ -137,8 +138,9 @@ jobs:
             - Pin submodule `microsoft/TypeScript` to the release tag
             - Copy `tsc/internal` → `pkg`
             - Rewrite imports and normalize `//go:generate`
+            - Keep committed generated files when upstream generators use `hereby`
             - Copy `tsc/testdata` → `testdata`
-            - `go mod tidy`
+            - Align the Go version and shared module versions, then `go mod tidy`
 
             After merge (with the `sync` label), `release.yml` will tag this repo `${{ steps.target.outputs.tag }}` and goreleaser will create a GitHub Release.
           # Stable branch name so a re-run updates the same open PR instead of opening another.

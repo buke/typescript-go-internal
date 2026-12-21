@@ -2,6 +2,8 @@
 # Sync microsoft/TypeScript/tsc/internal -> pkg, rewrite imports, and normalize go:generate directives.
 # Generation modes:
 #   SYNC_GENERATE=full  (default) run `go generate ./pkg/...` and create a temporary _submodules symlink
+#                       TypeScript 7.1+ tags use `npx hereby` from the upstream repo root; those
+#                       generated files are already committed, so in-repo generate is skipped.
 #   SYNC_GENERATE=light skip packages pkg/bundled and pkg/diagnostics
 #   SYNC_GENERATE=skip  skip generation
 # Module alignment modes:
@@ -140,7 +142,7 @@ find "${DEST_DIR}" -type f -name "*.go" -print0 | xargs -0 "${SED_INPLACE[@]}" \
 
 # Create symlink for generators that need TypeScript data files:
 #   _submodules -> microsoft/TypeScript/tsc/_submodules
-# (May be absent on some tags / main; skip if missing.)
+# TypeScript 7.0.x kept this under tsc/; 7.1+ dropped it. Skip if missing.
 ensure_ts_symlink() {
   local target="${UPSTREAM_TSC}/_submodules"
   local link="_submodules"
@@ -254,6 +256,48 @@ get_module_version() {
   awk -v m="$mod" '$1==m { print $2; exit }' "$req_file"
 }
 
+align_go_version() {
+  local upstream_go
+  local root_go
+
+  upstream_go="$(awk '/^go /{print $2; exit}' "${UPSTREAM_MOD_FILE}")"
+  if [[ -z "${upstream_go}" ]]; then
+    echo "Failed to read go version from ${UPSTREAM_MOD_FILE}"
+    exit 1
+  fi
+
+  root_go="$(awk '/^go /{print $2; exit}' go.mod)"
+  if [[ "${root_go}" != "${upstream_go}" ]]; then
+    echo "Updating go directive: ${root_go:-<missing>} -> ${upstream_go}"
+    GOWORK=off go mod edit -go="${upstream_go}"
+  else
+    echo "Go directive already matches upstream (${upstream_go})."
+  fi
+}
+
+uses_hereby_generate() {
+  grep -R --include='*.go' -E '^[[:space:]]*//go:generate[[:space:]]+npx[[:space:]]+hereby([[:space:]]|$)' "${DEST_DIR}" >/dev/null 2>&1
+}
+
+verify_committed_generated_files() {
+  local missing=0
+  local f
+  for f in \
+    pkg/ast/kind_generated.go \
+    pkg/bundled/libs_generated.go \
+    pkg/diagnostics/diagnostics_generated.go
+  do
+    if [[ ! -f "${f}" ]]; then
+      echo "Missing committed generated file: ${f}"
+      missing=1
+    fi
+  done
+  if [[ "${missing}" == "1" ]]; then
+    echo "Upstream hereby generators were skipped, but required generated files are absent."
+    exit 1
+  fi
+}
+
 align_go_mod_requires() {
   local mode="$1"
   local root_reqs
@@ -359,15 +403,25 @@ check_shared_mod_drift() {
   return 0
 }
 
-# Align root go.mod against upstream go.mod before tidy/generate.
+# Align the Go language version and shared deps before tidy/generate.
+align_go_version
 align_go_mod_requires "$MOD_ALIGN_MODE"
 
 # Tidy before generation
 echo "Running: go mod tidy (pre-generate)"
 GOWORK="${GOWORK:-off}" go mod tidy
+# tidy may introduce new shared direct deps at latest versions; pin them back.
+align_go_mod_requires "$MOD_ALIGN_MODE"
 
 # Run go:generate according to mode
 run_generate() {
+  if [[ "${GENERATE_MODE}" != "skip" ]] && uses_hereby_generate; then
+    echo "Skip in-repo go:generate: upstream uses 'npx hereby' from the TypeScript repo root."
+    echo "Using generated files committed in the release tag."
+    verify_committed_generated_files
+    return 0
+  fi
+
   case "${GENERATE_MODE}" in
     skip)
       echo "Skip go:generate (SYNC_GENERATE=skip)"
@@ -397,6 +451,7 @@ run_generate
 # Tidy after generation
 echo "Running: go mod tidy (post-generate)"
 GOWORK=off go mod tidy || true
+align_go_mod_requires "$MOD_ALIGN_MODE"
 
 # Optional guardrail for CI: fail when shared direct dependencies still drift.
 if [[ "$MOD_DRIFT_CHECK" == "1" ]]; then
