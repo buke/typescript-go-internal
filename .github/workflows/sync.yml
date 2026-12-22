@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "TypeScript tag to sync (e.g. v7.0.2). Empty = latest stable >= v7.0.0"
+        description: "TypeScript tag to sync (e.g. v7.1.2). Empty = latest stable >= v7.0.0"
         required: false
         type: string
         default: ""
@@ -63,7 +63,7 @@ jobs:
 
           # Skip when main is already pinned to this tag (unless force).
           # Without this, daily sync re-copies upstream testdata and can reopen
-          # no-op / regressive PRs (e.g. help baseline padding vs Version 7.0.2).
+          # no-op / regressive PRs (e.g. help baseline padding vs a specific Version string).
           # Prefer peeled commit SHA for annotated tags (refs/tags/X^{}).
           TARGET_SHA="$(git ls-remote --tags https://github.com/microsoft/TypeScript.git "refs/tags/${TAG}" "refs/tags/${TAG}^{}" \
             | awk '

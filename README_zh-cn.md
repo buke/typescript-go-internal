@@ -11,7 +11,7 @@
 
 ## 概述
 
-本仓库将 `microsoft/TypeScript/tsc/internal` 镜像并适配到 `pkg/...`，使这些包可以通过 `github.com/buke/typescript-go-internal/v7/pkg/...` 导入。它跟随 TypeScript **7.x 发版 tag**（当前为 `v7.0.2`），并保持仓库自包含，便于 CI 和外部使用。
+本仓库将 `microsoft/TypeScript/tsc/internal` 镜像并适配到 `pkg/...`，使这些包可以通过 `github.com/buke/typescript-go-internal/v7/pkg/...` 导入。它跟随 TypeScript **7.x 发版 tag**，并保持仓库自包含，便于 CI 和外部使用。
 
 注意事项：
 - 本项目独立运作，与 Microsoft 无关联。
@@ -21,7 +21,7 @@
 ## 安装
 
 ```bash
-go get github.com/buke/typescript-go-internal/v7@v7.0.2
+go get github.com/buke/typescript-go-internal/v7@latest
 ```
 
 ```go

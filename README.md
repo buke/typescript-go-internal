@@ -11,7 +11,7 @@ Expose selected internal Go packages from `microsoft/TypeScript` (`tsc/internal`
 
 ## Overview
 
-This repository mirrors and adapts `microsoft/TypeScript/tsc/internal` into `pkg/...` to make those packages importable as `github.com/buke/typescript-go-internal/v7/pkg/...`. It tracks TypeScript **7.x release tags** (currently `v7.0.2`) and remains self-contained for CI and external use.
+This repository mirrors and adapts `microsoft/TypeScript/tsc/internal` into `pkg/...` to make those packages importable as `github.com/buke/typescript-go-internal/v7/pkg/...`. It tracks TypeScript **7.x release tags** and remains self-contained for CI and external use.
 
 Notes:
 - This project is independent and not affiliated with Microsoft.
@@ -21,7 +21,7 @@ Notes:
 ## Install
 
 ```bash
-go get github.com/buke/typescript-go-internal/v7@v7.0.2
+go get github.com/buke/typescript-go-internal/v7@latest
 ```
 
 ```go
