@@ -1,7 +1,6 @@
 package core
 
-//go:generate go run golang.org/x/tools/cmd/stringer@latest -type=Tristate -output=tristate_stringer_generated.go
-//go:generate npx dprint fmt tristate_stringer_generated.go
+//go:generate npx hereby generate:tristate
 
 // Tristate
 

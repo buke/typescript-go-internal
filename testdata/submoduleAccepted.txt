@@ -302,6 +302,33 @@ compiler/indexTypeNoSubstitutionTemplateLiteral.symbols.diff
 compiler/indexTypeNoSubstitutionTemplateLiteral.types.diff
 compiler/inferenceFromIncompleteSource.errors.txt.diff
 
+## Heritage clause type references use type-space qualified names ##
+compiler/bluebirdStaticThis.types.diff
+compiler/classdecl(target=es2015).types.diff
+compiler/complexRecursiveCollections.types.diff
+compiler/complicatedPrivacy(target=es2015).types.diff
+compiler/declFileGenericType.types.diff
+compiler/declFileGenericType2.types.diff
+compiler/declFileModuleContinuation.types.diff
+compiler/declFileWithInternalModuleNameConflictsInExtendsClause1.types.diff
+compiler/declFileWithInternalModuleNameConflictsInExtendsClause2.types.diff
+compiler/declFileWithInternalModuleNameConflictsInExtendsClause3.types.diff
+compiler/declarationEmitNameConflicts.types.diff
+compiler/genericConstraintOnExtendedBuiltinTypes.types.diff
+compiler/genericConstraintOnExtendedBuiltinTypes2.types.diff
+compiler/interfaceDeclaration3.types.diff
+compiler/interfaceDeclaration4.types.diff
+compiler/interfacePropertiesWithSameName2.types.diff
+compiler/jsxComplexSignatureHasApplicabilityError.types.diff
+compiler/privacyClassImplementsClauseDeclFile.types.diff
+compiler/recursiveClassReferenceTest.types.diff
+compiler/unionReductionWithStringMappingAndIdenticalBaseTypeExistsNoCrash.types.diff
+conformance/extendsClause.types.diff
+conformance/genericTypeReferenceWithoutTypeArgument.types.diff
+conformance/implementsClause.types.diff
+conformance/inlineJsxFactoryDeclarationsLocalTypes.types.diff
+conformance/nestedNamespace.types.diff
+
 ## more concise errors ##
 compiler/arrayBestCommonTypes.errors.txt.diff
 compiler/arrayCast.errors.txt.diff
@@ -592,6 +619,7 @@ conformance/subtypingWithNumericIndexer4.errors.txt.diff
 conformance/subtypingWithStringIndexer2.errors.txt.diff
 conformance/subtypingWithStringIndexer3.errors.txt.diff
 conformance/subtypingWithStringIndexer4.errors.txt.diff
+conformance/thisTypeInFunctionsNegative.errors.txt.diff
 conformance/typedefMultipleTypeParameters.errors.txt.diff
 conformance/typeSatisfaction.errors.txt.diff
 conformance/typeSatisfaction_errorLocations1.errors.txt.diff
@@ -647,6 +675,7 @@ compiler/deeplyNestedAssignabilityIssue.errors.txt.diff
 compiler/esModuleInteropPrettyErrorRelatedInformation.errors.txt.diff
 compiler/prettyContextNotDebugAssertion.errors.txt.diff
 compiler/prettyFileWithErrorsAndTabs.errors.txt.diff
+compiler/manyCompilerErrorsInTheTwoFiles.errors.txt.diff
 
 ## "Call signature return type" layer removed from error pyramid
 compiler/promisePermutations.errors.txt.diff
@@ -664,6 +693,8 @@ conformance/types.asyncGenerators.es2018.2.errors.txt.diff
 
 ## Error spans for non-BMP characters (surrogate pairs) are measured by code points instead of UTF-16 code units, causing span widths and positions to shift
 compiler/regularExpressionCharacterClassRangeOrder.errors.txt.diff
+compiler/regularExpressionScanning(target=es2015).errors.txt.diff
+compiler/regularExpressionScanning(target=esnext).errors.txt.diff
 compiler/regularExpressionWithNonBMPFlags.errors.txt.diff
 compiler/unicodeEscapesInNames02(target=es2015).errors.txt.diff
 
@@ -787,12 +818,6 @@ conformance/jsdocImplements_missingType.errors.txt.diff
 compiler/mixinPrivateAndProtected.errors.txt.diff
 conformance/mixinAccessors3.errors.txt.diff
 conformance/typeArgumentInferenceWithClassExpression2.errors.txt.diff
-
-## One error instead of 3 emitted for `<T>(arg) => expr` in JSX-syntax files
-conformance/nodeModulesForbidenSyntax(module=node16).errors.txt.diff
-conformance/nodeModulesForbidenSyntax(module=node18).errors.txt.diff
-conformance/nodeModulesForbidenSyntax(module=node20).errors.txt.diff
-conformance/nodeModulesForbidenSyntax(module=nodenext).errors.txt.diff
 
 ## `super()` call no longer flagged as error when the class heritage clause already has an error. Immaterial.
 compiler/interfaceMergeWithNonGenericTypeArguments.errors.txt.diff
@@ -918,7 +943,7 @@ conformance/nodeModulesAllowJsTopLevelAwait(module=node20).js.diff
 conformance/nodeModulesAllowJsTopLevelAwait(module=nodenext).js.diff
 
 ## JS declaration emit adds `export import` modifier for require-style import assignments
-## https://github.com/microsoft/typescript-go/issues/3542
+## https://github.com/microsoft/TypeScript/tsc/issues/3542
 conformance/nodeModulesAllowJsImportAssignment(module=node16).js.diff
 conformance/nodeModulesAllowJsImportAssignment(module=node18).js.diff
 conformance/nodeModulesAllowJsImportAssignment(module=node20).js.diff
@@ -1060,6 +1085,7 @@ conformance/nestedDestructuringOfRequire.js.diff
 conformance/jsDeclarationsFunctionKeywordProp(target=es2015).js.diff
 conformance/jsDeclarationsFunctionKeywordPropExhaustive(target=es2015).js.diff
 conformance/nullPropertyName.js.diff
+conformance/typeFromPropertyAssignment29.js.diff
 
 ## Namespace converted to type alias in declaration emit (Documented in CHANGES.md in section "JSDoc Tags and Types")
 ## `namespace Dotted { type Name = number }` → `type Dotted = number`
@@ -1280,17 +1306,18 @@ conformance/jsdocDisallowedInTypescript.js.diff
 compiler/letDeclarations.js.diff
 
 ## Fix checks for disallowed property/accessor duplicate declarations
-## https://github.com/microsoft/typescript-go/pull/3672
+## https://github.com/microsoft/TypeScript/tsc/pull/3672
 compiler/allowJscheckJsTypeParameterNoCrash.types.diff
 compiler/fieldAndGetterWithSameName.symbols.diff
 conformance/autoAccessor11.symbols.diff
+conformance/objectLiteralErrors(target=es2015).errors.txt.diff
 conformance/objectLiteralErrors(target=es2015).symbols.diff
 conformance/objectLiteralErrors(target=es2015).types.diff
 conformance/propertyAndAccessorWithSameName.symbols.diff
 conformance/propertyAndAccessorWithSameName.types.diff
 
 ## Preserve native destructuring for CommonJS exports to keep iterator semantics
-## https://github.com/microsoft/typescript-go/issues/3701
+## https://github.com/microsoft/TypeScript/tsc/issues/3701
 compiler/bindingPatternOmittedExpressionNesting.js.diff
 compiler/declarationEmitRetainsJsdocyComments.js.diff
 compiler/destructuringInVariableDeclarations1.js.diff
@@ -1303,7 +1330,7 @@ compiler/exportObjectRest(module=commonjs,target=esnext).js.diff
 ## imports in the presence of TS2209 "ambiguous project root" errors.
 ## After merging repos, consider adding a `rootDir` option to these tests
 ## so the core functionality remains tested.
-## https://github.com/microsoft/typescript-go/issues/3775
+## https://github.com/microsoft/TypeScript/tsc/issues/3775
 compiler/nodeNextPackageSelfNameWithOutDir.errors.txt.diff
 compiler/nodeNextPackageSelfNameWithOutDirDeclDir.errors.txt.diff
 conformance/nodeAllowJsPackageSelfName(module=node16).errors.txt.diff
@@ -1320,7 +1347,7 @@ conformance/nodeModulesDeclarationEmitWithPackageExports(module=node20).errors.t
 conformance/nodeModulesDeclarationEmitWithPackageExports(module=nodenext).errors.txt.diff
 
 ## JSDoc module namepath module:A emits as unresolved module instead of any
-## https://github.com/microsoft/typescript-go/issues/3562
+## https://github.com/microsoft/TypeScript/tsc/issues/3562
 conformance/jsDeclarationsModuleReferenceHasEmit(target=es2015).js.diff
 compiler/lateBoundAssignmentCandidateJS2.js.diff
 compiler/lateBoundMethodNameAssigmentJS.js.diff
@@ -1333,14 +1360,14 @@ compiler/tslibMultipleMissingHelper.errors.txt.diff
 compiler/esModuleInteropTslibHelpers.errors.txt.diff
 
 # CJS exports pattern changes in declaration emit
-## https://github.com/microsoft/typescript-go/issues/3559
+## https://github.com/microsoft/TypeScript/tsc/issues/3559
 compiler/jsExportAssignmentNonMutableLocation.js.diff
 conformance/commonJSImportClassTypeReference.js.diff
 conformance/commonJSImportNestedClassTypeReference.js.diff
 conformance/jsDeclarationsExportDoubleAssignmentInClosure.js.diff
 
 # CJS export alias and element access patterns changed, for the better
-## https://github.com/microsoft/typescript-go/issues/3545
+## https://github.com/microsoft/TypeScript/tsc/issues/3545
 conformance/moduleExportAliasElementAccessExpression.js.diff
 conformance/moduleExportDuplicateAlias.js.diff
 conformance/moduleExportDuplicateAlias2.js.diff
@@ -1348,7 +1375,7 @@ conformance/moduleExportDuplicateAlias3.js.diff
 conformance/moduleExportsElementAccessAssignment.js.diff
 
 # CJS `module.exports = {}` now emits `export = _default` with inlined object type instead of named exports
-## https://github.com/microsoft/typescript-go/issues/3543
+## https://github.com/microsoft/TypeScript/tsc/issues/3543
 compiler/jsDeclarationEmitExportAssignedFunctionWithExtraTypedefsMembers.js.diff
 conformance/jsDeclarationsCommonjsRelativePath.js.diff
 conformance/jsDeclarationsDocCommentsOnConsts(target=es2015).js.diff
@@ -1365,7 +1392,7 @@ conformance/jsDeclarationsTypedefAndImportTypes.js.diff
 conformance/jsDeclarationsTypedefPropertyAndExportAssignment.js.diff
 
 # @overload handling changes in JS declaration emit (we no longer support @overload on declarations that can't have TS overloads)
-## https://github.com/microsoft/typescript-go/issues/3555
+## https://github.com/microsoft/TypeScript/tsc/issues/3555
 compiler/jsFileAlternativeUseOfOverloadTag.js.diff
 compiler/jsFileFunctionOverloads.js.diff
 compiler/jsFileFunctionOverloads2.js.diff
@@ -1376,14 +1403,14 @@ conformance/overloadTag1.js.diff
 conformance/overloadTag2.js.diff
 
 # Output file ordering changed + declaration types resolve to any instead of typeof references due to respecting `out` in package self-name resolution
-## https://github.com/microsoft/typescript-go/issues/3551
+## https://github.com/microsoft/TypeScript/tsc/issues/3551
 conformance/nodeModulesDeclarationEmitWithPackageExports(module=node16).js.diff
 conformance/nodeModulesDeclarationEmitWithPackageExports(module=node18).js.diff
 conformance/nodeModulesDeclarationEmitWithPackageExports(module=node20).js.diff
 conformance/nodeModulesDeclarationEmitWithPackageExports(module=nodenext).js.diff
 
 # CJS class expressions emit named class declarations instead of anonymous constructor types
-## https://github.com/microsoft/typescript-go/issues/3544
+## https://github.com/microsoft/TypeScript/tsc/issues/3544
 conformance/commonJSImportExportedClassExpression.js.diff
 conformance/jsDeclarationsExportAssignedClassExpression(target=es2015).js.diff
 conformance/jsDeclarationsExportAssignedClassExpressionAnonymous(target=es2015).js.diff
@@ -1392,12 +1419,12 @@ conformance/jsDeclarationsExportAssignedClassExpressionShadowing(target=es2015).
 conformance/jsDeclarationsExportAssignedVisibility(target=es2015).js.diff
 
 # @callback/@overload variadic intepreted differently than strada
-## https://github.com/microsoft/typescript-go/issues/3556
+## https://github.com/microsoft/TypeScript/tsc/issues/3556
 conformance/callbackTagNestedParameter.js.diff
 conformance/callbackTagVariadicType.js.diff
 
 # definiteAssignment shorthand in object literal loses optional modifier
-## https://github.com/microsoft/typescript-go/issues/3563
+## https://github.com/microsoft/TypeScript/tsc/issues/3563
 conformance/definiteAssignmentAssertionsWithObjectShortHand.js.diff
 
 # Const arrow functions are now emitted as such, not function declarations
@@ -1411,7 +1438,7 @@ conformance/jsDeclarationsOptionalTypeLiteralProps2.js.diff
 conformance/typeFromPropertyAssignment39.js.diff
 
 # Better `typeof` usage for function expressions
-## https://github.com/microsoft/typescript-go/pull/4507
+## https://github.com/microsoft/TypeScript/tsc/pull/4507
 compiler/declarationEmitPartialNodeReuseTypeOf.js.diff
 compiler/declarationEmitPartialNodeReuseTypeReferences.js.diff
 compiler/declarationEmitPartialReuseComputedProperty.js.diff
@@ -1424,3 +1451,89 @@ conformance/noInferRedeclaration.js.diff
 
 # Better isolatedDeclarations error issued on cast initializer before required parameter
 compiler/isolatedDeclarationsAddUndefined.errors.txt.diff
+
+# Fixed bogus circularity error caused by reporting missing `this.` member in a return expression
+compiler/checkingObjectWithThisInNamePositionNoCrash.errors.txt.diff
+compiler/accessorInferredReturnTypeErrorInReturnStatement.errors.txt.diff
+conformance/thisInObjectLiterals.errors.txt.diff
+
+# Better circularity handling in computed name checking
+compiler/blockScopedBindingUsedBeforeDef.errors.txt.diff
+
+# Minor differences in related spans or error locations for circular mapped types
+compiler/incorrectRecursiveMappedTypeConstraint.errors.txt.diff
+compiler/typeParameterWithInvalidConstraintType.errors.txt.diff
+conformance/recursiveMappedTypes.errors.txt.diff
+
+# Slight difference in checking parse errors
+compiler/reachabilityChecksNoCrash1.errors.txt.diff
+
+# Reduction in follow-on errors after erroneous use of `in` in computed name
+conformance/mappedTypeProperties.errors.txt.diff
+
+# Vastly different parsing
+conformance/jsdocDisallowedInTypescript.errors.txt.diff
+
+# Differing/better spans/related info for some errors
+compiler/constructorWithIncompleteTypeAnnotation.errors.txt.diff
+
+## checkchildren: dispatch methods now always check their child nodes ##
+# The checker methods dispatched from checkSourceElementWorker/checkExpressionWorker
+# (checkReturnStatement, checkYieldExpression, checkExportAssignment, checkTypePredicate,
+# checkAssertion) now always check their child nodes, even when an early return fires for a
+# grammar error or a misplaced construct (e.g. `yield`/`return` outside a function, `export =`
+# in a namespace). This keeps diagnostics stable regardless of traversal order and removes the
+# emit-resolver "pre-emit/post-emit diagnostic counts do not match" instability. The TypeScript
+# submodule skips these children on error paths (surfacing the diagnostics only lazily via the
+# emit resolver, if at all), so we now report some additional, correct diagnostics up front.
+compiler/multiLinePropertyAccessAndArrowFunctionIndent1.errors.txt.diff
+compiler/parseErrorIncorrectReturnToken.errors.txt.diff
+conformance/parserErrorRecovery_ModuleElement1.errors.txt.diff
+conformance/parserExportAssignment5.errors.txt.diff
+conformance/parserExportAssignment9.errors.txt.diff
+conformance/parserStatementIsNotAMemberVariableDeclaration1(alwaysstrict=true).errors.txt.diff
+conformance/YieldExpression12_es6.errors.txt.diff
+conformance/YieldExpression14_es6.errors.txt.diff
+conformance/YieldExpression15_es6.errors.txt.diff
+conformance/YieldExpression17_es6.errors.txt.diff
+conformance/YieldExpression2_es6.errors.txt.diff
+
+# Binding patterns are now preserved in declaration emit
+compiler/declarationEmitDestructuringArrayPattern1.js.diff
+compiler/declarationEmitDestructuringArrayPattern2.js.diff
+compiler/declarationEmitDestructuringArrayPattern3.js.diff
+compiler/declarationEmitDestructuringArrayPattern4.js.diff
+compiler/declarationEmitDestructuringArrayPattern5.js.diff
+compiler/declarationEmitDestructuringObjectLiteralPattern.js.diff
+compiler/declarationEmitDestructuringObjectLiteralPattern1.js.diff
+compiler/declarationEmitDestructuringObjectLiteralPattern2.js.diff
+compiler/declarationEmitDestructuringPrivacyError.js.diff
+compiler/declarationEmitExpressionInExtends6.js.diff
+compiler/declarationEmitNonExportedBindingPattern.js.diff
+compiler/declarationEmitOptionalMappedTypePropertyNoStrictNullChecks1.js.diff
+compiler/declarationEmitOptionalMappedTypePropertyNoStrictNullChecks2.js.diff
+compiler/declarationEmitOptionalMappedTypePropertyNoStrictNullChecks3.js.diff
+compiler/destructuredDeclarationEmit.js.diff
+compiler/isolatedDeclarationErrorsExpressions.errors.txt.diff
+conformance/dependentDestructuredVariables.js.diff
+conformance/stringLiteralTypesAndTuples01.js.diff
+
+## Preserve enum members in inferred computed property names ##
+compiler/declarationEmitComputedNameConstEnumAlias.js.diff
+compiler/declarationEmitComputedNameConstEnumAlias.types.diff
+compiler/declarationEmitComputedPropertyNameEnum1.types.diff
+compiler/declarationEmitStringEnumUsedInNonlocalSpread.types.diff
+compiler/duplicateObjectLiteralProperty_computedName2.types.diff
+compiler/duplicateObjectLiteralProperty_computedName3.types.diff
+compiler/isolatedDeclarationErrorsObjects.types.diff
+compiler/objectLiteralEnumPropertyNames.types.diff
+compiler/reducibleIndexedAccessTypes.types.diff
+compiler/typeGuardNarrowsIndexedAccessOfKnownProperty11.types.diff
+compiler/typeGuardNarrowsIndexedAccessOfKnownProperty12.types.diff
+conformance/computedPropertyNames47_ES5(target=es2015).types.diff
+conformance/computedPropertyNames47_ES6.types.diff
+conformance/computedPropertyNames48_ES5(target=es2015).types.diff
+conformance/computedPropertyNames48_ES6.types.diff
+conformance/computedPropertyNames7_ES5(target=es2015).types.diff
+conformance/computedPropertyNames7_ES6.types.diff
+conformance/destructuringObjectBindingPatternAndAssignment7(target=esnext).types.diff

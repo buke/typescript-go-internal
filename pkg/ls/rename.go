@@ -11,11 +11,14 @@ import (
 	"github.com/buke/typescript-go-internal/v7/pkg/compiler"
 	"github.com/buke/typescript-go-internal/v7/pkg/core"
 	"github.com/buke/typescript-go-internal/v7/pkg/diagnostics"
+	"github.com/buke/typescript-go-internal/v7/pkg/jsnum"
 	"github.com/buke/typescript-go-internal/v7/pkg/locale"
 	"github.com/buke/typescript-go-internal/v7/pkg/ls/lsconv"
 	"github.com/buke/typescript-go-internal/v7/pkg/ls/lsutil"
 	"github.com/buke/typescript-go-internal/v7/pkg/lsp/lsproto"
 	"github.com/buke/typescript-go-internal/v7/pkg/module"
+	"github.com/buke/typescript-go-internal/v7/pkg/scanner"
+	"github.com/buke/typescript-go-internal/v7/pkg/spanmap"
 	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 )
 
@@ -26,13 +29,43 @@ type RenameInfo struct {
 	LocalizedErrorMessage string
 	DisplayName           string
 	TriggerSpan           lsproto.Range
-	FileToRename          string
-	NewFileName           string
+	FileToRename          tspath.RootedPath
+	NewFileName           tspath.RootedPath
+}
+
+type mappedRenameEdit struct {
+	uri  lsproto.DocumentUri
+	edit *lsproto.TextEdit
+}
+
+type renameEditKey struct {
+	uri       lsproto.DocumentUri
+	textRange lsproto.Range
+}
+
+func deduplicateRenameEdits(mappedEdits []mappedRenameEdit) (map[lsproto.DocumentUri][]*lsproto.TextEdit, bool) {
+	editTexts := make(map[renameEditKey]string)
+	uniqueEdits := make([]mappedRenameEdit, 0, len(mappedEdits))
+	for _, mappedEdit := range mappedEdits {
+		key := renameEditKey{uri: mappedEdit.uri, textRange: mappedEdit.edit.Range}
+		if existingText, ok := editTexts[key]; ok {
+			if existingText != mappedEdit.edit.NewText {
+				return nil, false
+			}
+			continue
+		}
+		editTexts[key] = mappedEdit.edit.NewText
+		uniqueEdits = append(uniqueEdits, mappedEdit)
+	}
+	changes := make(map[lsproto.DocumentUri][]*lsproto.TextEdit)
+	for _, mappedEdit := range uniqueEdits {
+		changes[mappedEdit.uri] = append(changes[mappedEdit.uri], mappedEdit.edit)
+	}
+	return changes, true
 }
 
 func (l *LanguageService) ProvideRename(ctx context.Context, params *lsproto.RenameParams, orchestrator CrossProjectOrchestrator) (lsproto.WorkspaceEditOrNull, error) {
-	return handleCrossProject(
-		l,
+	return l.handleCrossProject(
 		ctx,
 		params,
 		orchestrator,
@@ -41,19 +74,24 @@ func (l *LanguageService) ProvideRename(ctx context.Context, params *lsproto.Ren
 		true,  /*isRename*/
 		false, /*implementations*/
 		symbolEntryTransformOptions{},
+		nil, /*defaultProjectData*/
 	)
 }
 
 func (l *LanguageService) GetRenameInfo(ctx context.Context, newName string, documentURI lsproto.DocumentUri, position lsproto.Position) RenameInfo {
 	program, sourceFile := l.getProgramAndFile(documentURI)
-	pos := int(l.converters.LineAndCharacterToPosition(sourceFile, position))
-
-	node := astnav.GetTouchingPropertyName(sourceFile, pos)
-	node = getAdjustedLocation(node, true /*forRename*/, sourceFile)
-
-	if nodeIsEligibleForRename(node) {
-		if renameInfo, ok := l.getRenameInfoForNode(ctx, newName, node, sourceFile, program); ok {
-			return renameInfo
+	positions := l.converters.FromLSPPositionForSourceFile(sourceFile, position, spanmap.FeatureRename)
+	for _, mapped := range positions {
+		if !mapped.Fidelity.IsExact() {
+			continue
+		}
+		sourceFile := mapped.Script
+		node := astnav.GetTouchingPropertyName(sourceFile, int(mapped.Position))
+		node = getAdjustedLocation(node, true /*forRename*/, sourceFile)
+		if nodeIsEligibleForRename(node) {
+			if renameInfo, ok := l.getRenameInfoForNode(ctx, newName, node, sourceFile, program); ok {
+				return renameInfo
+			}
 		}
 	}
 	return getRenameInfoError(ctx, diagnostics.You_cannot_rename_this_element)
@@ -74,30 +112,100 @@ func (l *LanguageService) symbolAndEntriesToRename(ctx context.Context, params *
 		return lsproto.WorkspaceEditOrNull{}, nil
 	}
 
-	entries := core.FlatMap(data.SymbolsAndEntries, func(s *SymbolAndEntries) []*ReferenceEntry { return s.references })
-	changes := make(map[lsproto.DocumentUri][]*lsproto.TextEdit)
+	var mappedEdits []mappedRenameEdit
 	ch, done := program.GetTypeChecker(ctx)
 	defer done()
 
 	quotePreference := lsutil.GetQuotePreference(sourceFile, l.UserPreferences())
-	useAliasesForRename := l.UserPreferences().UseAliasesForRename.IsTrueOrUnknown()
+	useAliasesForRename := l.UserPreferences().ProvidePrefixAndSuffixTextForRename.IsTrueOrUnknown()
+	renameToNonIdentifier := useAliasesForRename && !scanner.IsIdentifierText(params.NewName, core.LanguageVariantStandard)
+
+	var entries []*ReferenceEntry
+	for _, symbolAndEntries := range data.SymbolsAndEntries {
+		// A non-identifier name cannot be bound as a local, so `import { foo }` becomes
+		// `import { "new-name" as foo }` and uses of the local `foo` are left alone.
+		if renameToNonIdentifier && symbolAndEntries.definition != nil && symbolAndEntries.definition.symbol != nil {
+			if spec := ast.GetDeclarationOfKind(symbolAndEntries.definition.symbol, ast.KindImportSpecifier); spec != nil && spec.PropertyName() == nil && !isRenamingImportSpecifierLocal(data.OriginalNode, spec, ch) {
+				for _, entry := range symbolAndEntries.references {
+					if entry.kind != entryKindRange && entry.node != nil && ast.GetReparsedNodeForNode(entry.node) == spec.Name() {
+						entries = append(entries, entry)
+					}
+				}
+				continue
+			}
+		}
+		entries = append(entries, symbolAndEntries.references...)
+	}
 
 	for _, entry := range entries {
 		uri := l.getFileNameOfEntry(entry)
 		if l.UserPreferences().AllowRenameOfImportPath != core.TSTrue && entry.node != nil && ast.IsStringLiteralLike(entry.node) && ast.TryGetImportFromModuleSpecifier(entry.node) != nil {
 			continue
 		}
-		textEdit := &lsproto.TextEdit{
-			Range:   l.getRangeOfEntry(entry),
-			NewText: l.getTextForRename(data.OriginalNode, entry, params.NewName, ch, quotePreference, useAliasesForRename),
+		var jsxAttributeText string
+		if entry.kind != entryKindRange && entry.node != nil && ast.IsStringLiteral(entry.node) && ast.IsJsxAttribute(entry.node.Parent) {
+			// JSX attribute strings have no escapes, so a name the quotes cannot hold replaces the whole initializer.
+			jsxAttributeText = l.getJsxAttributeTextForRename(entry, params.NewName)
 		}
-		changes[uri] = append(changes[uri], textEdit)
+		rng, ok := l.renameEditRange(entry)
+		if !ok {
+			// The occurrence lies outside a verbatim span of a content-mapped file, so it cannot be
+			// written back to the original text. Skip it and keep renaming the remaining occurrences.
+			continue
+		}
+		newText := jsxAttributeText
+		if newText == "" {
+			newText = l.getTextForRename(data.OriginalNode, entry, params.NewName, ch, quotePreference, useAliasesForRename)
+		}
+		textEdit := &lsproto.TextEdit{
+			Range:   rng,
+			NewText: newText,
+		}
+		mappedEdits = append(mappedEdits, mappedRenameEdit{uri: uri, edit: textEdit})
+	}
+	changes, ok := deduplicateRenameEdits(mappedEdits)
+	if !ok {
+		return lsproto.WorkspaceEditOrNull{}, nil
 	}
 	return lsproto.WorkspaceEditOrNull{
 		WorkspaceEdit: &lsproto.WorkspaceEdit{
 			Changes: &changes,
 		},
 	}, nil
+}
+
+// getJsxAttributeTextForRename returns the text for a renamed JSX attribute string. When its quotes
+// can contain the new name, the edit keeps the entry's range inside the quotes; otherwise the entry's
+// range widens to the whole string so the edit can replace the initializer.
+func (l *LanguageService) getJsxAttributeTextForRename(entry *ReferenceEntry, newName string) string {
+	sourceFile := ast.GetSourceFileOfNode(entry.node)
+	start := scanner.GetTokenPosOfNode(entry.node, sourceFile, false /*includeJSDoc*/)
+	if jsxAttributeStringCanContain(newName, sourceFile.Text()[start]) {
+		return newName
+	}
+	textRange := core.NewTextRange(start, entry.node.End())
+	entry.sourceFile = sourceFile
+	entry.textRange = &textRange
+	entry.lspRange = nil
+	return jsxAttributeInitializerText(sourceFile, l.UserPreferences(), newName)
+}
+
+// renameEditRange returns the LSP range at which a rename occurrence should be edited. For occurrences in
+// content-mapped files it maps the transformed range strictly, returning ok=false when the occurrence is
+// not fully within a single verbatim span, so the caller can skip an edit that cannot be applied to the
+// original text.
+func (l *LanguageService) renameEditRange(entry *ReferenceEntry) (lsproto.Range, bool) {
+	l.resolveEntry(entry)
+	if entry.node == nil {
+		location, fidelity := l.sourceFileRangeToLSPLocation(entry.sourceFile, *entry.textRange)
+		return location.Range, fidelity.IsExact()
+	}
+	sourceFile := ast.GetSourceFileOfNode(entry.node)
+	if sourceFile == nil || sourceFile.SpanMap() == nil {
+		return l.getRangeOfEntry(entry), true
+	}
+	lspRange, fidelity := l.converters.ToLSPRange(sourceFile, *entry.textRange)
+	return lspRange, fidelity.IsExact()
 }
 
 // getRenameInfoForNode performs detailed validation for a rename operation on a specific node.
@@ -124,7 +232,7 @@ func (l *LanguageService) getRenameInfoForNode(ctx context.Context, newName stri
 	}
 
 	// Only allow a symbol to be renamed if it actually has at least one declaration.
-	if len(symbol.Declarations) == 0 {
+	if len(symbol.Declarations()) == 0 {
 		return RenameInfo{}, false
 	}
 
@@ -143,6 +251,9 @@ func (l *LanguageService) getRenameInfoForNode(ctx context.Context, newName stri
 }
 
 func nodeIsEligibleForRename(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
 	switch node.Kind {
 	case ast.KindIdentifier,
 		ast.KindPrivateIdentifier,
@@ -160,14 +271,14 @@ func nodeIsEligibleForRename(node *ast.Node) bool {
 // renameBlockedReason returns a non-nil diagnostic message if the rename should be blocked
 // because the symbol is a library definition, a default keyword, or would cross node_modules boundaries.
 func (l *LanguageService) renameBlockedReason(sourceFile *ast.SourceFile, node *ast.Node, symbol *ast.Symbol, ch *checker.Checker, program *compiler.Program) *diagnostics.Message {
-	for _, declaration := range symbol.Declarations {
+	for _, declaration := range symbol.Declarations() {
 		if isDefinedInLibraryFile(program, declaration) {
 			return diagnostics.You_cannot_rename_elements_that_are_defined_in_the_standard_TypeScript_library
 		}
 	}
 
 	// Cannot rename `default` as in `import { default as foo } from "./someModule"`
-	if ast.IsIdentifier(node) && node.Text() == "default" && symbol.Parent != nil && symbol.Parent.Flags&ast.SymbolFlagsModule != 0 {
+	if ast.IsIdentifier(node) && node.Text() == "default" && symbol.Parent() != nil && symbol.Parent().Flags()&ast.SymbolFlagsModule != 0 {
 		return diagnostics.You_cannot_rename_this_element
 	}
 
@@ -181,25 +292,25 @@ func (l *LanguageService) renameBlockedReason(sourceFile *ast.SourceFile, node *
 // isDefinedInLibraryFile checks if a declaration is from a default library file (e.g., lib.d.ts).
 func isDefinedInLibraryFile(program *compiler.Program, declaration *ast.Node) bool {
 	declSourceFile := ast.GetSourceFileOfNode(declaration)
-	return program.IsSourceFileDefaultLibrary(declSourceFile.Path()) && tspath.IsDeclarationFileName(declSourceFile.FileName())
+	return program.IsSourceFileDefaultLibrary(declSourceFile.PathKey()) && declSourceFile.FileName().IsDeclarationFile()
 }
 
 // wouldRenameInOtherNodeModules checks if renaming the symbol would affect node_modules.
 func wouldRenameInOtherNodeModules(originalFile *ast.SourceFile, symbol *ast.Symbol, ch *checker.Checker, preferences lsutil.UserPreferences) *diagnostics.Message {
 	sym := symbol
-	if !preferences.UseAliasesForRename.IsTrueOrUnknown() && sym.Flags&ast.SymbolFlagsAlias != 0 {
-		importSpecifier := core.Find(sym.Declarations, ast.IsImportSpecifier)
+	if !preferences.ProvidePrefixAndSuffixTextForRename.IsTrueOrUnknown() && sym.Flags()&ast.SymbolFlagsAlias != 0 {
+		importSpecifier := core.Find(sym.Declarations(), ast.IsImportSpecifier)
 		if importSpecifier != nil && importSpecifier.AsImportSpecifier().PropertyName == nil {
 			sym = ch.GetAliasedSymbol(sym)
 		}
 	}
 
-	declarations := sym.Declarations
+	declarations := sym.Declarations()
 	if len(declarations) == 0 {
 		return nil
 	}
 
-	originalPackage := module.ParseNodeModuleFromPath(originalFile.FileName(), false /*isFolder*/)
+	originalPackage := module.NodeModulePackageRootForFile(originalFile.FileName())
 	if originalPackage == "" {
 		// Original source file is not in node_modules.
 		for _, declaration := range declarations {
@@ -212,7 +323,7 @@ func wouldRenameInOtherNodeModules(originalFile *ast.SourceFile, symbol *ast.Sym
 
 	// Original source file is in node_modules.
 	for _, declaration := range declarations {
-		declPackage := module.ParseNodeModuleFromPath(ast.GetSourceFileOfNode(declaration).FileName(), false /*isFolder*/)
+		declPackage := module.NodeModulePackageRootForFile(ast.GetSourceFileOfNode(declaration).FileName())
 		if declPackage != "" && declPackage != originalPackage {
 			return diagnostics.You_cannot_rename_elements_that_are_defined_in_another_node_modules_folder
 		}
@@ -241,21 +352,18 @@ func (l *LanguageService) getRenameInfoForModule(ctx context.Context, newName st
 		return getRenameInfoError(ctx, diagnostics.File_rename_is_not_supported_by_the_editor), true
 	}
 
-	moduleSourceFile := core.Find(moduleSymbol.Declarations, ast.IsSourceFile)
+	moduleSourceFile := core.Find(moduleSymbol.Declarations(), ast.IsSourceFile)
 	if moduleSourceFile == nil {
 		return RenameInfo{}, false
 	}
 
 	fileName := moduleSourceFile.AsSourceFile().FileName()
-	withoutIndex := ""
+	var withoutIndex tspath.RootedPath
 	if !strings.HasSuffix(specifier.Text(), "/index") && !strings.HasSuffix(specifier.Text(), "/index.js") {
-		candidate := tspath.RemoveFileExtension(fileName)
-		if trimmed, ok := strings.CutSuffix(candidate, "/index"); ok {
-			withoutIndex = trimmed
-		}
+		withoutIndex = tryRemoveIndexFileName(fileName)
 	}
 
-	displayName := fileName
+	displayName := fileName.AsPath()
 	if withoutIndex != "" {
 		displayName = withoutIndex
 	}
@@ -263,35 +371,51 @@ func (l *LanguageService) getRenameInfoForModule(ctx context.Context, newName st
 
 	// Span should only be the last component of the path. + 1 to account for the quote character.
 	indexAfterLastSlash := strings.LastIndex(specifier.Text(), "/") + 1
-	start := specifier.Pos() + 1 + indexAfterLastSlash
+	start := astnav.GetStartOfNode(specifier, sourceFile, false /*includeJSDoc*/) + 1 + indexAfterLastSlash
 	length := len(specifier.Text()) - indexAfterLastSlash
 
+	triggerSpan, fidelity := l.converters.ToLSPRange(sourceFile, core.NewTextRange(start, start+length))
+	if !fidelity.IsExact() {
+		return RenameInfo{}, false
+	}
 	return RenameInfo{
 		CanRename:    true,
 		DisplayName:  specifier.Text()[indexAfterLastSlash:],
-		TriggerSpan:  l.converters.ToLSPRange(sourceFile, core.NewTextRange(start, start+length)),
+		TriggerSpan:  triggerSpan,
 		FileToRename: displayName,
 		NewFileName:  newFileName,
 	}, true
 }
 
+func tryRemoveIndexFileName(fileName tspath.RootedFilePath) tspath.RootedPath {
+	if tspath.RemoveFileExtension(fileName.BaseName()) == "index" {
+		root, relative := fileName.RootAndRelativePath()
+		if (root == "/" || root.AsPath().IsDynamic()) && tspath.RemoveFileExtension(relative) == "index" {
+			return ""
+		}
+		return fileName.Directory().AsPath()
+	}
+	return ""
+}
+
 // Adjust the new name based on the old path that an import specifier resolves to.
 // For example, if specifier "a.js" resolves to file a.ts, renaming "a.js" -> "b.js" should mean file rename a.ts -> b.ts.
-func (l *LanguageService) getNewFileNameForModuleRename(oldPath, specifierText, newName string) string {
-	newPath := tspath.CombinePaths(tspath.GetDirectoryPath(oldPath), newName)
-	ignoreCase := !l.host.UseCaseSensitiveFileNames()
+func (l *LanguageService) getNewFileNameForModuleRename(oldPath tspath.RootedPath, specifierText, newName string) tspath.RootedPath {
+	oldFileName := tspath.RootedFilePathFromPath(oldPath)
+	newPath := oldPath.Directory().ResolveFile(newName)
+	caseSensitivity := l.host.CaseSensitivity()
 	var oldExt string
-	if tspath.IsDeclarationFileName(oldPath) {
-		oldExt = tspath.GetDeclarationFileExtension(oldPath)
+	if oldFileName.IsDeclarationFile() {
+		oldExt = oldFileName.DeclarationFileExtension()
 	} else {
-		oldExt = tspath.GetAnyExtensionFromPath(oldPath, nil /*extensions*/, ignoreCase)
+		oldExt = oldFileName.AnyExtension(nil /*extensions*/, caseSensitivity)
 	}
-	if !tspath.HasExtension(newPath) {
-		newPath = newPath + oldExt
-	} else if tspath.GetAnyExtensionFromPath(newPath, nil /*extensions*/, ignoreCase) == tspath.GetAnyExtensionFromPath(specifierText, nil /*extensions*/, ignoreCase) {
-		newPath = tspath.ChangeAnyExtension(newPath, oldExt, nil /*extensions*/, ignoreCase)
+	if !newPath.HasExtension() {
+		newPath = newPath.AppendSuffix(oldExt)
+	} else if newPath.AnyExtension(nil /*extensions*/, caseSensitivity) == tspath.GetAnyExtensionFromPath(specifierText, nil /*extensions*/, caseSensitivity) {
+		newPath = newPath.ChangeAnyExtension(oldExt, nil /*extensions*/, caseSensitivity)
 	}
-	return newPath
+	return newPath.AsPath()
 }
 
 func (l *LanguageService) getTextForRename(originalNode *ast.Node, entry *ReferenceEntry, newText string, ch *checker.Checker, quotePreference lsutil.QuotePreference, useAliasesForRename bool) string {
@@ -300,6 +424,7 @@ func (l *LanguageService) getTextForRename(originalNode *ast.Node, entry *Refere
 		kind := entry.kind
 		parent := node.Parent
 		name := originalNode.Text()
+		propertyText := quoteNonIdentifierName(newText, quotePreference)
 		isShorthandAssignment := ast.IsShorthandPropertyAssignment(parent)
 		switch {
 		case isShorthandAssignment || (isObjectBindingElementWithoutPropertyName(parent) && parent.Name() == node && parent.AsBindingElement().DotDotDotToken == nil):
@@ -307,7 +432,7 @@ func (l *LanguageService) getTextForRename(originalNode *ast.Node, entry *Refere
 				return name + ": " + newText
 			}
 			if kind == entryKindSearchedPropertyFoundLocal {
-				return newText + ": " + name
+				return propertyText + ": " + name
 			}
 			// In `const o = { x }; o.x`, symbolAtLocation at `x` in `{ x }` is the property symbol.
 			// For a binding element `const { x } = o;`, symbolAtLocation at `x` is the property symbol.
@@ -316,44 +441,105 @@ func (l *LanguageService) getTextForRename(originalNode *ast.Node, entry *Refere
 				if ast.IsObjectLiteralExpression(grandParent) && ast.IsBinaryExpression(grandParent.Parent) && ast.IsModuleExportsAccessExpression(grandParent.Parent.AsBinaryExpression().Left) {
 					return name + ": " + newText
 				}
-				return newText + ": " + name
+				return propertyText + ": " + name
 			}
 			return name + ": " + newText
 		case ast.IsImportSpecifier(parent) && parent.PropertyName() == nil:
 			// If the original symbol was using this alias, just rename the alias.
-			var originalSymbol *ast.Symbol
-			if ast.IsExportSpecifier(originalNode.Parent) {
-				originalSymbol = ch.GetExportSpecifierLocalTargetSymbol(originalNode.Parent)
-			} else {
-				originalSymbol = ch.GetSymbolAtLocation(originalNode)
-			}
-			if originalSymbol != nil && slices.Contains(originalSymbol.Declarations, parent) {
+			if isRenamingImportSpecifierLocal(originalNode, parent, ch) {
 				return name + " as " + newText
+			}
+			if propertyText != newText {
+				return propertyText + " as " + name
 			}
 			return newText
 		case ast.IsExportSpecifier(parent) && parent.PropertyName() == nil:
 			// If the symbol for the node is same as declared node symbol use prefix text
-			if originalNode == entry.node || ch.GetSymbolAtLocation(originalNode) == ch.GetSymbolAtLocation(entry.node) {
-				return name + " as " + newText
+			usePrefix := originalNode == entry.node || ch.GetSymbolAtLocation(originalNode) == ch.GetSymbolAtLocation(entry.node)
+			if ast.IsStringLiteralLike(node) {
+				// For `export { "a b" } from "m"`, the edit range covers the literal's contents
+				// between its quotes, so the text closes and reopens them around " as ".
+				quoteChar := lsutil.QuoteCharOfLiteral(node)
+				exportName, localName := newText, name
+				if usePrefix {
+					exportName, localName = name, newText
+				}
+				return stringLiteralRenameText(node, lsutil.EscapeString(exportName, quoteChar)+string(quoteChar)+" as "+string(quoteChar)+lsutil.EscapeString(localName, quoteChar))
 			}
-			return newText + " as " + name
+			if usePrefix {
+				return name + " as " + propertyText
+			}
+			return propertyText + " as " + name
 		}
+	}
+
+	if entry.kind != entryKindRange && ast.IsStringLiteralLike(entry.node) {
+		return stringLiteralRenameText(entry.node, lsutil.EscapeString(newText, lsutil.QuoteCharOfLiteral(entry.node)))
 	}
 
 	// If the node is a numerical indexing literal, then add quotes around the property access.
 	if entry.kind != entryKindRange && ast.IsNumericLiteral(entry.node) && ast.IsAccessExpression(entry.node.Parent) {
-		quote := getQuoteFromPreference(quotePreference)
-		return quote + newText + quote
+		return lsutil.QuoteString(newText, quotePreference.QuoteChar())
+	}
+
+	// A numeric property name, as in `{ 0: x }`, keeps a new name that is a non-negative number
+	// and must be quoted when the new name is not an identifier.
+	if entry.kind != entryKindRange && ast.IsNumericLiteral(entry.node) && ast.IsDeclarationName(entry.node) {
+		if !strings.HasPrefix(newText, "-") && jsnum.IsNumericLiteralName(newText) {
+			return newText
+		}
+		return quoteNonIdentifierName(newText, quotePreference)
+	}
+
+	if entry.kind != entryKindRange && ast.IsIdentifier(entry.node) && isModuleExportNameOfSpecifier(entry.node) {
+		return quoteNonIdentifierName(newText, quotePreference)
 	}
 
 	return newText
 }
 
-func getQuoteFromPreference(quotePreference lsutil.QuotePreference) string {
-	if quotePreference == lsutil.QuotePreferenceSingle {
-		return "'"
+func isRenamingImportSpecifierLocal(originalNode *ast.Node, importSpecifier *ast.Node, ch *checker.Checker) bool {
+	var originalSymbol *ast.Symbol
+	if ast.IsExportSpecifier(originalNode.Parent) {
+		originalSymbol = ch.GetExportSpecifierLocalTargetSymbol(originalNode.Parent)
+	} else {
+		originalSymbol = ch.GetSymbolAtLocation(originalNode)
 	}
-	return `"`
+	return originalSymbol != nil && slices.Contains(originalSymbol.Declarations(), importSpecifier)
+}
+
+// isModuleExportNameOfSpecifier reports whether node names a module export, which may be
+// written as a string literal: `a` in `import { a as b }` and `export { b as a }`, and both
+// names in `export { a as b } from "m"`.
+func isModuleExportNameOfSpecifier(node *ast.Node) bool {
+	parent := node.Parent
+	switch {
+	case ast.IsImportSpecifier(parent):
+		return parent.PropertyName() == node
+	case ast.IsExportSpecifier(parent):
+		return parent.Name() == node || parent.Parent.Parent.AsExportDeclaration().ModuleSpecifier != nil
+	case ast.IsNamespaceExport(parent):
+		return true
+	}
+	return false
+}
+
+func quoteNonIdentifierName(name string, quotePreference lsutil.QuotePreference) string {
+	if scanner.IsIdentifierText(name, core.LanguageVariantStandard) {
+		return name
+	}
+	return lsutil.QuoteString(name, quotePreference.QuoteChar())
+}
+
+// stringLiteralRenameText returns the edit text that gives a string literal the
+// already escaped contents. The rename range of an empty literal includes its
+// quotes, so the text includes them too.
+func stringLiteralRenameText(node *ast.StringLiteralLike, contents string) string {
+	if node.End()-scanner.GetTokenPosOfNode(node, ast.GetSourceFileOfNode(node), false /*includeJSDoc*/) <= 2 {
+		quoteChar := string(lsutil.QuoteCharOfLiteral(node))
+		return quoteChar + contents + quoteChar
+	}
+	return contents
 }
 
 func getRenameInfoError(ctx context.Context, message *diagnostics.Message) RenameInfo {
@@ -371,9 +557,13 @@ func getRenameInfoSuccess(node *ast.Node, sourceFile *ast.SourceFile, displayNam
 		start++
 		end--
 	}
+	triggerSpan, fidelity := converters.ToLSPRange(sourceFile, core.NewTextRange(start, end))
+	if !fidelity.IsExact() {
+		return RenameInfo{CanRename: false}
+	}
 	return RenameInfo{
 		CanRename:   true,
 		DisplayName: displayName,
-		TriggerSpan: converters.ToLSPRange(sourceFile, core.NewTextRange(start, end)),
+		TriggerSpan: triggerSpan,
 	}
 }

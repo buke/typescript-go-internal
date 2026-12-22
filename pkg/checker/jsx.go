@@ -36,6 +36,7 @@ type JsxElementLinks struct {
 	resolvedJsxElementAttributesType *Type       // Resolved element attributes type of a JSX opening-like element
 	jsxNamespace                     *ast.Symbol // Resolved JSX namespace symbol for this node
 	jsxImplicitImportContainer       *ast.Symbol // Resolved module symbol the implicit JSX import of this file should refer to
+	firstJSXTagInFile                *ast.Node   // The first JSX tag in the file
 }
 
 var JsxNames = struct {
@@ -123,6 +124,7 @@ func (c *Checker) checkJsxFragment(node *ast.Node) *Type {
 }
 
 func (c *Checker) checkJsxAttributes(node *ast.Node, checkMode CheckMode) *Type {
+	c.checkNodeDeferred(node)
 	return c.createJsxAttributesTypeFromAttributesProperty(node.Parent, checkMode)
 }
 
@@ -273,17 +275,17 @@ func (c *Checker) discriminateContextualTypeByJSXAttributes(node *ast.Node, cont
 			return false
 		}
 		initializer := p.Initializer()
-		return (initializer == nil || c.isPossiblyDiscriminantValue(initializer)) && c.isDiscriminantProperty(contextualType, symbol.Name)
+		return (initializer == nil || c.isPossiblyDiscriminantValue(initializer)) && c.isDiscriminantProperty(contextualType, symbol.Name())
 	})
 	discriminantMembers := core.Filter(c.getPropertiesOfType(contextualType), func(s *ast.Symbol) bool {
-		if s.Flags&ast.SymbolFlagsOptional == 0 || node.Symbol() == nil {
+		if s.Flags()&ast.SymbolFlagsOptional == 0 || node.Symbol() == nil {
 			return false
 		}
 		element := node.Parent.Parent
-		if s.Name == jsxChildrenPropertyName && ast.IsJsxElement(element) && len(ast.GetSemanticJsxChildren(element.Children().Nodes)) != 0 {
+		if s.Name() == jsxChildrenPropertyName && ast.IsJsxElement(element) && len(ast.GetSemanticJsxChildren(element.Children().Nodes)) != 0 {
 			return false
 		}
-		return node.Symbol().Members[s.Name] == nil && c.isDiscriminantProperty(contextualType, s.Name)
+		return node.Symbol().Members().Get(s.Name()) == nil && c.isDiscriminantProperty(contextualType, s.Name())
 	})
 	discriminator := &ObjectLiteralDiscriminator{c: c, props: discriminantProperties, members: discriminantMembers}
 	discriminated := c.discriminateTypeByDiscriminableItems(contextualType, discriminator)
@@ -464,8 +466,8 @@ func (c *Checker) elaborateIterableOrArrayLikeTargetElementwise(iterator iter.Se
 					diag := createDiagnosticForNode(prop, diagnostics.Type_0_is_not_assignable_to_type_1_with_exactOptionalPropertyTypes_Colon_true_Consider_adding_undefined_to_the_type_of_the_target, c.TypeToString(specificSource), c.TypeToString(targetPropType))
 					c.reportDiagnostic(diag, diagnosticOutput)
 				} else {
-					targetIsOptional := propName != ast.InternalSymbolNameMissing && core.OrElse(c.getPropertyOfType(tupleOrArrayLikeTargetParts, propName), c.unknownSymbol).Flags&ast.SymbolFlagsOptional != 0
-					sourceIsOptional := propName != ast.InternalSymbolNameMissing && core.OrElse(c.getPropertyOfType(source, propName), c.unknownSymbol).Flags&ast.SymbolFlagsOptional != 0
+					targetIsOptional := propName != ast.InternalSymbolNameMissing && core.OrElse(c.getPropertyOfType(tupleOrArrayLikeTargetParts, propName), c.unknownSymbol).Flags()&ast.SymbolFlagsOptional != 0
+					sourceIsOptional := propName != ast.InternalSymbolNameMissing && core.OrElse(c.getPropertyOfType(source, propName), c.unknownSymbol).Flags()&ast.SymbolFlagsOptional != 0
 					targetPropType = c.removeMissingType(targetPropType, targetIsOptional)
 					sourcePropType = c.removeMissingType(sourcePropType, targetIsOptional && sourceIsOptional)
 					result := c.checkTypeRelatedToEx(specificSource, targetPropType, relation, prop, nil, diagnosticOutput)
@@ -521,12 +523,12 @@ func (c *Checker) getJSXFragmentType(node *ast.Node) *Type {
 		links.jsxFragmentType = c.errorType
 		return links.jsxFragmentType
 	}
-	if jsxFactorySymbol.Name == ReactNames.Fragment {
+	if jsxFactorySymbol.Name() == ReactNames.Fragment {
 		links.jsxFragmentType = c.getTypeOfSymbol(jsxFactorySymbol)
 		return links.jsxFragmentType
 	}
 	resolvedAlias := jsxFactorySymbol
-	if jsxFactorySymbol.Flags&ast.SymbolFlagsAlias != 0 {
+	if jsxFactorySymbol.Flags()&ast.SymbolFlagsAlias != 0 {
 		resolvedAlias = c.resolveAlias(jsxFactorySymbol)
 	}
 
@@ -668,8 +670,8 @@ func (c *Checker) checkApplicableSignatureForJsxCallLikeElement(node *ast.Node, 
 			// We will not report errors in this function for fragments, since we do not check them in this function
 			diag := NewDiagnosticForNode(tagName, diagnostics.Tag_0_expects_at_least_1_arguments_but_the_JSX_factory_2_provides_at_most_3, entityNameToString(tagName), absoluteMinArgCount, entityNameToString(factory), maxParamCount)
 			tagNameSymbol := c.getSymbolAtLocation(tagName, false)
-			if tagNameSymbol != nil && tagNameSymbol.ValueDeclaration != nil {
-				diag.AddRelatedInfo(NewDiagnosticForNode(tagNameSymbol.ValueDeclaration, diagnostics.X_0_is_declared_here, entityNameToString(tagName)))
+			if tagNameSymbol != nil && tagNameSymbol.ValueDeclaration() != nil {
+				diag.AddRelatedInfo(NewDiagnosticForNode(tagNameSymbol.ValueDeclaration(), diagnostics.X_0_is_declared_here, entityNameToString(tagName)))
 			}
 			c.reportDiagnostic(diag, diagnosticOutput)
 		}
@@ -708,9 +710,9 @@ func (c *Checker) checkApplicableSignatureForJsxCallLikeElement(node *ast.Node, 
 func (c *Checker) createJsxAttributesTypeFromAttributesProperty(openingLikeElement *ast.Node, checkMode CheckMode) *Type {
 	var allAttributesTable ast.SymbolTable
 	if c.strictNullChecks {
-		allAttributesTable = make(ast.SymbolTable)
+		allAttributesTable = ast.NewSymbolTable()
 	}
-	attributesTable := make(ast.SymbolTable)
+	attributesTable := ast.NewSymbolTable()
 	var attributesSymbol *ast.Symbol
 	attributeParent := openingLikeElement
 	spread := c.emptyJsxObjectType
@@ -739,27 +741,21 @@ func (c *Checker) createJsxAttributesTypeFromAttributesProperty(openingLikeEleme
 			if ast.IsJsxAttribute(attributeDecl) {
 				exprType := c.checkJsxAttribute(attributeDecl, checkMode)
 				objectFlags |= exprType.objectFlags & ObjectFlagsPropagatingFlags
-				attributeSymbol := c.newSymbol(ast.SymbolFlagsProperty|member.Flags, member.Name)
-				attributeSymbol.Declarations = member.Declarations
-				attributeSymbol.Parent = member.Parent
-				if member.ValueDeclaration != nil {
-					attributeSymbol.ValueDeclaration = member.ValueDeclaration
+				attributeSymbol := c.newSymbol(ast.SymbolFlagsProperty|member.Flags(), member.Name())
+				attributeSymbol.SetDeclarations(member.Declarations())
+				attributeSymbol.SetParent(member.Parent())
+				if member.ValueDeclaration() != nil {
+					attributeSymbol.SetValueDeclaration(member.ValueDeclaration())
 				}
 				links := c.valueSymbolLinks.Get(attributeSymbol)
 				links.resolvedType = exprType
 				links.target = member
-				attributesTable[attributeSymbol.Name] = attributeSymbol
+				attributesTable.Set(attributeSymbol.Name(), attributeSymbol)
 				if allAttributesTable != nil {
-					allAttributesTable[attributeSymbol.Name] = attributeSymbol
+					allAttributesTable.Set(attributeSymbol.Name(), attributeSymbol)
 				}
 				if attributeDecl.Name().Text() == jsxChildrenPropertyName {
 					explicitlySpecifyChildrenAttribute = true
-				}
-				if contextualType != nil {
-					prop := c.getPropertyOfType(contextualType, member.Name)
-					if prop != nil && prop.Declarations != nil && c.isDeprecatedSymbol(prop) && ast.IsIdentifier(attributeDecl.Name()) {
-						c.addDeprecatedSuggestion(attributeDecl.Name(), prop.Declarations, attributeDecl.Name().Text())
-					}
 				}
 				if contextualType != nil && checkMode&CheckModeInferential != 0 && checkMode&CheckModeSkipContextSensitive == 0 && c.isContextSensitive(attributeDecl) {
 					inferenceContext := c.getInferenceContext(attributes)
@@ -770,9 +766,9 @@ func (c *Checker) createJsxAttributesTypeFromAttributesProperty(openingLikeEleme
 				}
 			} else {
 				debug.Assert(attributeDecl.Kind == ast.KindJsxSpreadAttribute)
-				if len(attributesTable) != 0 {
+				if attributesTable.Len() != 0 {
 					spread = c.getSpreadType(spread, createJsxAttributesType(), attributesSymbol, objectFlags, false /*readonly*/)
-					attributesTable = make(ast.SymbolTable)
+					attributesTable = ast.NewSymbolTable()
 				}
 				exprType := c.getReducedType(c.checkExpressionEx(attributeDecl.Expression(), checkMode&CheckModeInferential))
 				if IsTypeAny(exprType) {
@@ -794,7 +790,7 @@ func (c *Checker) createJsxAttributesTypeFromAttributesProperty(openingLikeEleme
 			}
 		}
 		if !hasSpreadAnyType {
-			if len(attributesTable) != 0 {
+			if attributesTable.Len() != 0 {
 				spread = c.getSpreadType(spread, createJsxAttributesType(), attributesSymbol, objectFlags, false /*readonly*/)
 			}
 		}
@@ -847,11 +843,11 @@ func (c *Checker) createJsxAttributesTypeFromAttributesProperty(openingLikeEleme
 				links.resolvedType = c.createArrayType(c.getUnionType(childTypes))
 			}
 			// Fake up a property declaration for the children
-			childrenPropSymbol.ValueDeclaration = c.factory.NewPropertySignatureDeclaration(nil, c.factory.NewIdentifier(jsxChildrenPropertyName), nil /*postfixToken*/, nil /*type*/, nil /*initializer*/)
-			childrenPropSymbol.ValueDeclaration.Parent = attributeParent
-			childrenPropSymbol.ValueDeclaration.AsPropertySignatureDeclaration().Symbol = childrenPropSymbol
-			childPropMap := make(ast.SymbolTable)
-			childPropMap[jsxChildrenPropertyName] = childrenPropSymbol
+			childrenPropSymbol.SetValueDeclaration(c.factory.NewPropertySignatureDeclaration(nil, c.factory.NewIdentifier(jsxChildrenPropertyName), nil /*postfixToken*/, nil /*type*/, nil /*initializer*/))
+			childrenPropSymbol.ValueDeclaration().Parent = attributeParent
+			childrenPropSymbol.ValueDeclaration().AsPropertySignatureDeclaration().Symbol = childrenPropSymbol
+			childPropMap := ast.NewSymbolTable()
+			childPropMap.Set(jsxChildrenPropertyName, childrenPropSymbol)
 			spread = c.getSpreadType(spread, c.newAnonymousType(attributesSymbol, childPropMap, nil, nil, nil), attributesSymbol, objectFlags|c.getPropagatingFlagsOfTypes(childTypes, TypeFlagsNone), false /*readonly*/)
 		}
 	}
@@ -991,14 +987,14 @@ func (c *Checker) getJsxPropsTypeFromClassType(sig *Signature, context *ast.Node
 }
 
 func (c *Checker) getJsxPropsTypeForSignatureFromMember(sig *Signature, forcedLookupLocation string) *Type {
-	if sig.composite != nil {
+	if sig.getComposite() != nil {
 		// JSX Elements using the legacy `props`-field based lookup (eg, react class components) need to treat the `props` member as an input
 		// instead of an output position when resolving the signature. We need to go back to the input signatures of the composite signature,
 		// get the type of `props` on each return type individually, and then _intersect them_, rather than union them (as would normally occur
 		// for a union signature). It's an unfortunate quirk of looking in the output of the signature for the type we want to use for the input.
 		// The default behavior of `getTypeOfFirstParameterOfSignatureWithFallback` when no `props` member name is defined is much more sane.
 		var results []*Type
-		for _, signature := range sig.composite.signatures {
+		for _, signature := range sig.getComposite().signatures {
 			instance := c.getReturnTypeOfSignature(signature)
 			if IsTypeAny(instance) {
 				return instance
@@ -1034,7 +1030,7 @@ func (c *Checker) getJsxManagedAttributesFromLocatedAttributes(context *ast.Node
 func (c *Checker) instantiateAliasOrInterfaceWithDefaults(managedSym *ast.Symbol, typeArguments []*Type, inJavaScript bool) *Type {
 	declaredManagedType := c.getDeclaredTypeOfSymbol(managedSym)
 	// fetches interface type, or initializes symbol links type parameters
-	if managedSym.Flags&ast.SymbolFlagsTypeAlias != 0 {
+	if managedSym.Flags()&ast.SymbolFlagsTypeAlias != 0 {
 		params := c.typeAliasLinks.Get(managedSym).typeParameters
 		if len(params) >= len(typeArguments) {
 			args := c.fillMissingTypeArguments(typeArguments, params, len(typeArguments), inJavaScript)
@@ -1053,7 +1049,7 @@ func (c *Checker) instantiateAliasOrInterfaceWithDefaults(managedSym *ast.Symbol
 
 func (c *Checker) getJsxLibraryManagedAttributes(jsxNamespace *ast.Symbol) *ast.Symbol {
 	if jsxNamespace != nil {
-		return c.getSymbol(jsxNamespace.Exports, JsxNames.LibraryManagedAttributes, ast.SymbolFlagsType)
+		return c.getSymbol(jsxNamespace.Exports(), JsxNames.LibraryManagedAttributes, ast.SymbolFlagsType)
 	}
 	return nil
 }
@@ -1061,7 +1057,7 @@ func (c *Checker) getJsxLibraryManagedAttributes(jsxNamespace *ast.Symbol) *ast.
 func (c *Checker) getJsxElementTypeSymbol(jsxNamespace *ast.Symbol) *ast.Symbol {
 	// JSX.ElementType [symbol]
 	if jsxNamespace != nil {
-		return c.getSymbol(jsxNamespace.Exports, JsxNames.ElementType, ast.SymbolFlagsType)
+		return c.getSymbol(jsxNamespace.Exports(), JsxNames.ElementType, ast.SymbolFlagsType)
 	}
 	return nil
 }
@@ -1095,7 +1091,7 @@ func (c *Checker) getJsxElementChildrenPropertyName(jsxNamespace *ast.Symbol) st
 func (c *Checker) getNameFromJsxElementAttributesContainer(nameOfAttribPropContainer string, jsxNamespace *ast.Symbol) string {
 	// JSX.ElementAttributesProperty | JSX.ElementChildrenAttribute [symbol]
 	if jsxNamespace != nil {
-		jsxElementAttribPropInterfaceSym := c.getSymbol(jsxNamespace.Exports, nameOfAttribPropContainer, ast.SymbolFlagsType)
+		jsxElementAttribPropInterfaceSym := c.getSymbol(jsxNamespace.Exports(), nameOfAttribPropContainer, ast.SymbolFlagsType)
 		if jsxElementAttribPropInterfaceSym != nil {
 			jsxElementAttribPropInterfaceType := c.getDeclaredTypeOfSymbol(jsxElementAttribPropInterfaceSym)
 			propertiesOfJsxElementAttribPropInterface := c.getPropertiesOfType(jsxElementAttribPropInterfaceType)
@@ -1104,11 +1100,11 @@ func (c *Checker) getNameFromJsxElementAttributesContainer(nameOfAttribPropConta
 				return ""
 			}
 			if len(propertiesOfJsxElementAttribPropInterface) == 1 {
-				return propertiesOfJsxElementAttribPropInterface[0].Name
+				return propertiesOfJsxElementAttribPropInterface[0].Name()
 			}
-			if len(propertiesOfJsxElementAttribPropInterface) > 1 && len(jsxElementAttribPropInterfaceSym.Declarations) != 0 {
+			if len(propertiesOfJsxElementAttribPropInterface) > 1 && len(jsxElementAttribPropInterfaceSym.Declarations()) != 0 {
 				// More than one property on ElementAttributesProperty is an error
-				c.error(jsxElementAttribPropInterfaceSym.Declarations[0], diagnostics.The_global_type_JSX_0_may_not_have_more_than_one_property, nameOfAttribPropContainer)
+				c.error(jsxElementAttribPropInterfaceSym.Declarations()[0], diagnostics.The_global_type_JSX_0_may_not_have_more_than_one_property, nameOfAttribPropContainer)
 			}
 		}
 	}
@@ -1451,32 +1447,42 @@ func markAsSynthetic(node *ast.Node) bool {
 }
 
 func (c *Checker) getJsxNamespaceContainerForImplicitImport(location *ast.Node) *ast.Symbol {
-	var file *ast.SourceFile
-	var links *JsxElementLinks
-	if location != nil {
-		if file = ast.GetSourceFileOfNode(location); file != nil {
-			links = c.jsxElementLinks.Get(file.AsNode())
-		}
-	}
-	if links != nil && links.jsxImplicitImportContainer != nil {
+	file := ast.GetSourceFileOfNode(location)
+	links := c.jsxElementLinks.Get(file.AsNode())
+	if links.jsxImplicitImportContainer != nil {
 		return core.IfElse(links.jsxImplicitImportContainer == c.unknownSymbol, nil, links.jsxImplicitImportContainer)
+	}
+	canonicalErrorTag := links.firstJSXTagInFile
+	if canonicalErrorTag == nil {
+		var visit ast.Visitor
+		visit = func(node *ast.Node) bool {
+			if ast.IsJsxElement(node) || ast.IsJsxSelfClosingElement(node) {
+				links.firstJSXTagInFile = node
+				return true
+			}
+			if ast.IsJsxFragment(node) {
+				links.firstJSXTagInFile = node.AsJsxFragment().OpeningFragment // to match strada, fragments issue errors on the opening fragment instead of the whole tag
+				return true
+			}
+			return node.ForEachChild(visit)
+		}
+		file.ForEachChild(visit)
+		canonicalErrorTag = links.firstJSXTagInFile
 	}
 	moduleReference, specifier := c.getJSXRuntimeImportSpecifier(file)
 	if moduleReference == "" {
 		return nil
 	}
 	errorMessage := diagnostics.This_JSX_tag_requires_the_module_path_0_to_exist_but_none_could_be_found_Make_sure_you_have_types_for_the_appropriate_package_installed
-	mod := c.resolveExternalModule(core.OrElse(specifier, location), moduleReference, errorMessage, location, false)
+	mod := c.resolveExternalModule(core.OrElse(specifier, canonicalErrorTag), moduleReference, errorMessage, canonicalErrorTag, false, nil /*importAttributesType*/)
 	var result *ast.Symbol
 	if mod != nil && mod != c.unknownSymbol {
 		result = c.getMergedSymbol(c.resolveSymbol(mod))
 	}
-	if links != nil {
-		links.jsxImplicitImportContainer = core.OrElse(result, c.unknownSymbol)
-	}
+	links.jsxImplicitImportContainer = core.OrElse(result, c.unknownSymbol)
 	return result
 }
 
 func (c *Checker) getJSXRuntimeImportSpecifier(file *ast.SourceFile) (moduleReference string, specifier *ast.Node) {
-	return c.program.GetJSXRuntimeImportSpecifier(file.Path())
+	return c.program.GetJSXRuntimeImportSpecifier(file.PathKey())
 }

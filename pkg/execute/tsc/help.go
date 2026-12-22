@@ -29,7 +29,7 @@ func PrintHelp(sys System, locale locale.Locale, commandLine *tsoptions.ParsedCo
 // string later written into baselines (see harnessutil.FakeTSVersion), instead of
 // core.Version() which changes length across releases and shifts spacing.
 func versionForDisplay(sys System) string {
-	if v := sys.GetEnvironmentVariable("TS_TEST_VERSION"); v != "" {
+	if v, ok := sys.GetEnvironmentVariable("TS_TEST_VERSION"); ok && v != "" {
 		return v
 	}
 	return core.Version()
@@ -126,10 +126,6 @@ func printAllHelp(sys System, locale locale.Locale, options []*tsoptions.Command
 	// ALL COMPILER OPTIONS section
 	afterCompilerOptions := diagnostics.You_can_learn_about_all_of_the_compiler_options_at_0.Localize(locale, "https://aka.ms/tsc")
 	output = append(output, generateSectionOptionsOutput(sys, locale, diagnostics.ALL_COMPILER_OPTIONS.Localize(locale), options, true, nil, &afterCompilerOptions)...)
-
-	// WATCH OPTIONS section
-	beforeWatchOptions := diagnostics.Including_watch_w_will_start_watching_the_current_project_for_the_file_changes_Once_set_you_can_config_watch_mode_with_Colon.Localize(locale)
-	output = append(output, generateSectionOptionsOutput(sys, locale, diagnostics.WATCH_OPTIONS.Localize(locale), tsoptions.OptionsForWatch, false, &beforeWatchOptions, nil)...)
 
 	// BUILD OPTIONS section
 	beforeBuildOptions := diagnostics.Using_build_b_will_make_tsc_behave_more_like_a_build_orchestrator_than_a_compiler_This_is_used_to_trigger_building_composite_projects_which_you_can_learn_more_about_at_0.Localize(locale, "https://aka.ms/tsc-composite-builds")

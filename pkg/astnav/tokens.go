@@ -2,6 +2,9 @@ package astnav
 
 import (
 	"fmt"
+	"slices"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/buke/typescript-go-internal/v7/pkg/ast"
 	"github.com/buke/typescript-go-internal/v7/pkg/core"
@@ -24,6 +27,65 @@ func GetTouchingPropertyName(sourceFile *ast.SourceFile, position int) *ast.Node
 	return getTokenAtPosition(sourceFile, position, false /*allowPositionInLeadingTrivia*/, func(node *ast.Node) bool {
 		return ast.IsPropertyNameLiteral(node) || ast.IsKeywordKind(node.Kind) || ast.IsPrivateIdentifier(node)
 	})
+}
+
+func GetPossibleSymbolReferenceNodes(sourceFile *ast.SourceFile, symbolName string, container *ast.Node) []*ast.Node {
+	return core.MapNonNil(GetPossibleSymbolReferencePositions(sourceFile, symbolName, container), func(pos int) *ast.Node {
+		if referenceLocation := GetTouchingPropertyName(sourceFile, pos); referenceLocation != sourceFile.AsNode() {
+			return referenceLocation
+		}
+		return nil
+	})
+}
+
+func GetPossibleSymbolReferencePositions(sourceFile *ast.SourceFile, symbolName string, container *ast.Node) []int {
+	positions := []int{}
+
+	// TODO: Cache symbol existence for files to save text search
+	// Also, need to make this work for unicode escapes.
+
+	// Be resilient in the face of a symbol with no name or zero length name
+	if symbolName == "" {
+		return positions
+	}
+
+	text := sourceFile.Text()
+	sourceLength := len(text)
+	symbolNameLength := len(symbolName)
+
+	if container == nil {
+		container = sourceFile.AsNode()
+	}
+
+	foundIndex := strings.Index(text[container.Pos():], symbolName)
+	if foundIndex == -1 {
+		return positions
+	}
+	position := container.Pos() + foundIndex
+	endPos := container.End()
+	for position >= 0 && position < endPos {
+		// We found a match. Make sure the runes before and after it are not identifier parts.
+		endPosition := position + symbolNameLength
+		before, _ := utf8.DecodeLastRuneInString(text[:position])
+		after, _ := utf8.DecodeRuneInString(text[endPosition:])
+
+		if (position == 0 || !scanner.IsIdentifierPart(before)) &&
+			(endPosition == sourceLength || !scanner.IsIdentifierPart(after)) {
+			// Found a real match.  Keep searching.
+			positions = append(positions, position)
+		}
+		startIndex := position + symbolNameLength + 1
+		if startIndex > len(text) {
+			break
+		}
+		if foundIndex := strings.Index(text[startIndex:], symbolName); foundIndex != -1 {
+			position = startIndex + foundIndex
+		} else {
+			break
+		}
+	}
+
+	return positions
 }
 
 func GetTouchingToken(sourceFile *ast.SourceFile, position int) *ast.Node {
@@ -63,9 +125,20 @@ func getTokenAtPosition(
 	// When scanning in between nodes for token, we should only scan up to the start of `nodeAfterLeft`.
 	var nodeAfterLeft *ast.Node
 
+	getIncludedPrecedingToken := func(subtree *ast.Node) *ast.Node {
+		child := FindPrecedingTokenEx(sourceFile, position, subtree, false /*excludeJSDoc*/)
+		if child != nil && child.End() == position && includePrecedingTokenAtEndPosition(child) {
+			return child
+		}
+		return nil
+	}
+
 	testNode := func(node *ast.Node) int {
 		if node.Kind != ast.KindEndOfFile && node.End() == position &&
 			includePrecedingTokenAtEndPosition != nil && node.Flags&ast.NodeFlagsReparsed == 0 {
+			if prevSubtree != nil && getIncludedPrecedingToken(prevSubtree) != nil {
+				return 0
+			}
 			prevSubtree = node
 		}
 
@@ -91,7 +164,7 @@ func getTokenAtPosition(
 		// We can't abort visiting children, so once a match is found, we set `next`
 		// and do nothing on subsequent visits.
 		if node == nil || node.Flags&ast.NodeFlagsReparsed != 0 {
-			return nil
+			return node
 		}
 		if nodeAfterLeft == nil {
 			nodeAfterLeft = node
@@ -131,9 +204,9 @@ func getTokenAtPosition(
 			if nodeList.End() == position && includePrecedingTokenAtEndPosition != nil {
 				left = nodeList.End()
 				nodeAfterLeft = nil
-				for i := len(nodeList.Nodes) - 1; i >= 0; i-- {
-					if nodeList.Nodes[i].Flags&ast.NodeFlagsReparsed == 0 {
-						prevSubtree = nodeList.Nodes[i]
+				for _, v := range slices.Backward(nodeList.Nodes) {
+					if v.Flags&ast.NodeFlagsReparsed == 0 {
+						prevSubtree = v
 						break
 					}
 				}
@@ -185,14 +258,14 @@ func getTokenAtPosition(
 		return nodeList
 	}
 
+	visitor := getNodeVisitor(visitNode, visitNodeList)
 	for {
-		VisitEachChildAndJSDoc(current, sourceFile, visitNode, visitNodeList)
+		visitEachChildAndJSDoc(current, sourceFile, visitor)
 		// If prevSubtree was set on the last iteration, it ends at the target position.
 		// Check if the rightmost token of prevSubtree should be returned based on the
 		// `includePrecedingTokenAtEndPosition` callback.
 		if prevSubtree != nil {
-			child := FindPrecedingTokenEx(sourceFile, position, prevSubtree, false /*excludeJSDoc*/)
-			if child != nil && child.End() == position && includePrecedingTokenAtEndPosition(child) {
+			if child := getIncludedPrecedingToken(prevSubtree); child != nil {
 				// Optimization: includePrecedingTokenAtEndPosition only ever returns true
 				// for real AST nodes, so we don't run the scanner here.
 				return child
@@ -304,7 +377,10 @@ func VisitEachChildAndJSDoc(
 	visitNode func(*ast.Node, *ast.NodeVisitor) *ast.Node,
 	visitNodes func(*ast.NodeList, *ast.NodeVisitor) *ast.NodeList,
 ) {
-	visitor := getNodeVisitor(visitNode, visitNodes)
+	visitEachChildAndJSDoc(node, sourceFile, getNodeVisitor(visitNode, visitNodes))
+}
+
+func visitEachChildAndJSDoc(node *ast.Node, sourceFile *ast.SourceFile, visitor *ast.NodeVisitor) {
 	for _, jsdoc := range node.JSDoc(sourceFile) {
 		if visitor.Hooks.VisitNode != nil {
 			visitor.Hooks.VisitNode(jsdoc, visitor)
@@ -406,9 +482,9 @@ func FindPrecedingTokenEx(sourceFile *ast.SourceFile, position int, startNode *a
 					// Find jsdoc preceding the foundChild.
 					var jsDoc *ast.Node
 					nodeJSDoc := n.JSDoc(sourceFile)
-					for i := len(nodeJSDoc) - 1; i >= 0; i-- {
-						if nodeJSDoc[i].Pos() >= foundChild.Pos() {
-							jsDoc = nodeJSDoc[i]
+					for _, n := range slices.Backward(nodeJSDoc) {
+						if n.Pos() >= foundChild.Pos() {
+							jsDoc = n
 							break
 						}
 					}
@@ -553,7 +629,7 @@ func findRightmostValidToken(endPos int, sourceFile *ast.SourceFile, containingN
 				for startPos < min(visitedNode.Pos(), position) {
 					token := scanNavigationToken(scanner, n)
 					tokenStart := scanner.TokenStart()
-					if tokenStart >= position {
+					if tokenStart >= min(visitedNode.Pos(), position) {
 						break
 					}
 					tokenFullStart := scanner.TokenFullStart()
@@ -571,7 +647,7 @@ func findRightmostValidToken(endPos int, sourceFile *ast.SourceFile, containingN
 			for startPos < min(endPos, position) {
 				token := scanNavigationToken(scanner, n)
 				tokenStart := scanner.TokenStart()
-				if tokenStart >= position {
+				if tokenStart >= min(endPos, position) {
 					break
 				}
 				tokenFullStart := scanner.TokenFullStart()

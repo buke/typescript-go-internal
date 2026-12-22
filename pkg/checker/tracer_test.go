@@ -7,6 +7,7 @@ import (
 
 	"github.com/buke/typescript-go-internal/v7/pkg/json"
 	"github.com/buke/typescript-go-internal/v7/pkg/tracing"
+	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 	"github.com/buke/typescript-go-internal/v7/pkg/vfs/vfstest"
 	"gotest.tools/v3/assert"
 )
@@ -16,7 +17,7 @@ func TestTracerPushPreservesEndArgMutations(t *testing.T) {
 
 	fsys := vfstest.FromMap(fstest.MapFS{
 		"/trace": &fstest.MapFile{Mode: fs.ModeDir},
-	}, true)
+	}, tspath.CaseSensitive)
 
 	tr, err := tracing.StartTracing(fsys, "/trace", "", true /*deterministic*/)
 	assert.NilError(t, err)

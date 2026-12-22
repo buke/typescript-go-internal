@@ -20,13 +20,13 @@ import (
 )
 
 var testFiles = []string{
-	filepath.Join(repo.TypeScriptSubmodulePath(), "src/services/mapCode.ts"),
+	filepath.Join(repo.TestDataPath(), "fixtures/services/mapCode.ts"),
 }
 
 func TestGetTokenAtPosition(t *testing.T) {
 	t.Parallel()
-	repo.SkipIfNoTypeScriptSubmodule(t)
 	jstest.SkipIfNoNodeJS(t)
+	jstest.SkipIfNoTypeScriptJS(t)
 
 	t.Run("baseline", func(t *testing.T) {
 		t.Parallel()
@@ -57,7 +57,7 @@ func TestGetTokenAtPosition(t *testing.T) {
 }`
 		file := parser.ParseSourceFile(ast.SourceFileParseOptions{
 			FileName: "/test.js",
-			Path:     "/test.js",
+			PathKey:  "/test.js",
 		}, fileText, core.ScriptKindJS)
 
 		// Position of 'x' inside the parenthesized expression (position 52)
@@ -85,7 +85,7 @@ func TestGetTokenAtPosition(t *testing.T) {
 }`
 		file := parser.ParseSourceFile(ast.SourceFileParseOptions{
 			FileName: "/test.js",
-			Path:     "/test.js",
+			PathKey:  "/test.js",
 		}, fileText, core.ScriptKindJS)
 
 		// Find position of 'x' in the type assertion
@@ -105,7 +105,7 @@ func TestGetTokenAtPosition(t *testing.T) {
 		`
 		file := parser.ParseSourceFile(ast.SourceFileParseOptions{
 			FileName: "/file.ts",
-			Path:     "/file.ts",
+			PathKey:  "/file.ts",
 		}, fileText, core.ScriptKindTS)
 		assert.Equal(t, astnav.GetTokenAtPosition(file, 0), astnav.GetTokenAtPosition(file, 0))
 	})
@@ -114,7 +114,7 @@ func TestGetTokenAtPosition(t *testing.T) {
 func TestGetTouchingPropertyName(t *testing.T) {
 	t.Parallel()
 	jstest.SkipIfNoNodeJS(t)
-	repo.SkipIfNoTypeScriptSubmodule(t)
+	jstest.SkipIfNoTypeScriptJS(t)
 
 	baselineTokens(
 		t,
@@ -150,7 +150,7 @@ func baselineTokens(t *testing.T, testName string, includeEOF bool, getTSTokens 
 			tsTokens := getTSTokens(string(fileText), positions)
 			file := parser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/file.ts",
-				Path:     "/file.ts",
+				PathKey:  "/file.ts",
 			}, string(fileText), core.ScriptKindTS)
 
 			var output strings.Builder
@@ -204,7 +204,7 @@ func baselineGoTokensJSON(t *testing.T, testName string, getGoToken func(file *a
 
 			file := parser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/file.ts",
-				Path:     "/file.ts",
+				PathKey:  "/file.ts",
 			}, string(fileText), core.ScriptKindTS)
 
 			maxPos := len(fileText)
@@ -459,8 +459,8 @@ func writeRangeDiff(output *strings.Builder, file *ast.SourceFile, diff tokenDif
 
 func TestFindPrecedingToken(t *testing.T) {
 	t.Parallel()
-	repo.SkipIfNoTypeScriptSubmodule(t)
 	jstest.SkipIfNoNodeJS(t)
+	jstest.SkipIfNoTypeScriptJS(t)
 
 	t.Run("baseline", func(t *testing.T) {
 		t.Parallel()
@@ -487,7 +487,6 @@ func TestFindPrecedingToken(t *testing.T) {
 
 func TestFindNextToken(t *testing.T) {
 	t.Parallel()
-	repo.SkipIfNoTypeScriptSubmodule(t)
 
 	t.Run("go baseline json", func(t *testing.T) {
 		t.Parallel()
@@ -578,7 +577,7 @@ export function isAnyDirectorySeparator(charCode: number): boolean {
 			t.Parallel()
 			file := parser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/file.ts",
-				Path:     "/file.ts",
+				PathKey:  "/file.ts",
 			}, testCase.fileContent, core.ScriptKindTS)
 			token := astnav.FindPrecedingToken(file, testCase.position)
 			assert.Equal(t, token.Kind, testCase.expectedKind)
@@ -623,4 +622,16 @@ func tsFindPrecedingTokens(t *testing.T, fileText string, positions []int) []*to
 	info, err := jstest.EvalNodeScriptWithTS[[]*tokenInfo](t, script, dir, "")
 	assert.NilError(t, err)
 	return info
+}
+
+func BenchmarkGetTokenAtPositionNested(b *testing.B) {
+	text := "const value = " + strings.Repeat("call(", 24) + "target" + strings.Repeat(")", 24) + ";"
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/test.ts", PathKey: "/test.ts"}, text, core.ScriptKindTS)
+	position := strings.Index(text, "target")
+	b.ReportAllocs()
+	for b.Loop() {
+		if token := astnav.GetTokenAtPosition(file, position); token == nil || token.Kind != ast.KindIdentifier {
+			b.Fatal("target token not found")
+		}
+	}
 }

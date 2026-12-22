@@ -1,109 +1,150 @@
 package outputpaths
 
 import (
-	"strings"
-
 	"github.com/buke/typescript-go-internal/v7/pkg/ast"
+	"github.com/buke/typescript-go-internal/v7/pkg/contentmapper"
 	"github.com/buke/typescript-go-internal/v7/pkg/core"
 	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 )
 
 type OutputPathsHost interface {
-	CommonSourceDirectory() string
-	GetCurrentDirectory() string
-	UseCaseSensitiveFileNames() bool
+	CommonSourceDirectory() tspath.RootedDirectoryPath
+	ContentMapperExtensionForFileName(fileName tspath.RootedFilePath) string
+	ContentMapperExtensionRewrites() []tspath.ExtensionRewrite
+	CaseSensitivity() tspath.CaseSensitivity
 }
 
 type OutputPaths struct {
-	jsFilePath          string
-	sourceMapFilePath   string
-	declarationFilePath string
-	declarationMapPath  string
+	jsFilePath             tspath.RootedFilePath
+	sourceMapFilePath      tspath.RootedFilePath
+	declarationFilePath    tspath.RootedFilePath
+	declarationMapPath     tspath.RootedFilePath
+	externalOutputFilePath tspath.RootedFilePath
 }
 
 // DeclarationFilePath implements declarations.OutputPaths.
-func (o *OutputPaths) DeclarationFilePath() string {
+func (o *OutputPaths) DeclarationFilePath() tspath.RootedFilePath {
 	return o.declarationFilePath
 }
 
 // JsFilePath implements declarations.OutputPaths.
-func (o *OutputPaths) JsFilePath() string {
+func (o *OutputPaths) JsFilePath() tspath.RootedFilePath {
 	return o.jsFilePath
 }
 
-func (o *OutputPaths) SourceMapFilePath() string {
+func (o *OutputPaths) SourceMapFilePath() tspath.RootedFilePath {
 	return o.sourceMapFilePath
 }
 
-func (o *OutputPaths) DeclarationMapPath() string {
+func (o *OutputPaths) DeclarationMapPath() tspath.RootedFilePath {
 	return o.declarationMapPath
 }
 
-func GetOutputPathsFor(sourceFile *ast.SourceFile, options *core.CompilerOptions, host OutputPathsHost, forceDtsEmit bool) *OutputPaths {
-	ownOutputFilePath := getOwnEmitOutputFilePath(sourceFile.FileName(), options, host, GetOutputExtension(sourceFile.FileName(), options.Jsx))
+func (o *OutputPaths) ExternalOutputFilePath() tspath.RootedFilePath {
+	return o.externalOutputFilePath
+}
+
+type ForceEmitPaths struct {
+	Dts            bool
+	Js             bool
+	DeclarationMap bool
+}
+
+func GetOutputPathsFor(sourceFile *ast.SourceFile, options *core.CompilerOptions, host OutputPathsHost, force ForceEmitPaths) *OutputPaths {
+	fileName := sourceFile.FileName()
+	ownOutputFilePath := getOwnEmitOutputFilePathForFileName(fileName, options, host, GetOutputExtensionForFileName(fileName, options.Jsx))
 	isJsonFile := ast.IsJsonSourceFile(sourceFile)
 	// If json file emits to the same location skip writing it, if emitDeclarationOnly skip writing it
 	isJsonEmittedToSameLocation := isJsonFile &&
-		tspath.ComparePaths(sourceFile.FileName(), ownOutputFilePath, tspath.ComparePathsOptions{
-			CurrentDirectory:          host.GetCurrentDirectory(),
-			UseCaseSensitiveFileNames: host.UseCaseSensitiveFileNames(),
-		}) == 0
+		host.CaseSensitivity().CompareFilePaths(fileName, ownOutputFilePath) == 0
 	paths := &OutputPaths{}
-	if options.EmitDeclarationOnly != core.TSTrue && !isJsonEmittedToSameLocation {
+	if sourceFile.ContentMapper() != "" {
+		paths.externalOutputFilePath = GetExternalOutputFileName(sourceFile.FileName(), options, host)
+	}
+	if sourceFile.ContentMapper() == "" && (force.Js || options.EmitDeclarationOnly != core.TSTrue) && !isJsonEmittedToSameLocation {
 		paths.jsFilePath = ownOutputFilePath
 		if !ast.IsJsonSourceFile(sourceFile) {
 			paths.sourceMapFilePath = GetSourceMapFilePath(paths.jsFilePath, options)
 		}
 	}
-	if forceDtsEmit || options.GetEmitDeclarations() && !isJsonFile {
-		paths.declarationFilePath = GetDeclarationEmitOutputFilePath(sourceFile.FileName(), options, host)
-		if options.GetAreDeclarationMapsEnabled() {
-			paths.declarationMapPath = paths.declarationFilePath + ".map"
+	if force.Dts || options.GetEmitDeclarations() && !isJsonFile {
+		paths.declarationFilePath = getDeclarationEmitOutputFilePathForFileName(fileName, options, host)
+		if options.GetAreDeclarationMapsEnabled() || force.DeclarationMap && options.DeclarationMap.IsTrue() {
+			paths.declarationMapPath = paths.declarationFilePath.AppendSuffix(".map")
 		}
 	}
 	return paths
 }
 
-func ForEachEmittedFile(host OutputPathsHost, options *core.CompilerOptions, action func(emitFileNames *OutputPaths, sourceFile *ast.SourceFile) bool, sourceFiles []*ast.SourceFile, forceDtsEmit bool) bool {
+func ForEachEmittedFile(
+	host OutputPathsHost,
+	options *core.CompilerOptions,
+	action func(emitFileNames *OutputPaths, sourceFile *ast.SourceFile) bool,
+	sourceFiles []*ast.SourceFile,
+	externalOutputSourceFiles []*ast.SourceFile,
+	forceDtsEmit bool,
+) bool {
+	seen := make(map[*ast.SourceFile]struct{}, len(sourceFiles))
 	for _, sourceFile := range sourceFiles {
-		if action(GetOutputPathsFor(sourceFile, options, host, forceDtsEmit), sourceFile) {
+		seen[sourceFile] = struct{}{}
+		if action(GetOutputPathsFor(sourceFile, options, host, ForceEmitPaths{Dts: forceDtsEmit}), sourceFile) {
+			return true
+		}
+	}
+	for _, sourceFile := range externalOutputSourceFiles {
+		if _, ok := seen[sourceFile]; ok {
+			continue
+		}
+		paths := &OutputPaths{externalOutputFilePath: GetExternalOutputFileName(sourceFile.FileName(), options, host)}
+		if action(paths, sourceFile) {
 			return true
 		}
 	}
 	return false
 }
 
-func GetOutputJSFileName(inputFileName string, options *core.CompilerOptions, host OutputPathsHost) string {
-	if options.EmitDeclarationOnly.IsTrue() {
+func GetOutputJSFileName(inputFileName tspath.RootedFilePath, options *core.CompilerOptions, host OutputPathsHost) tspath.RootedFilePath {
+	if options.EmitDeclarationOnly.IsTrue() || isContentMappedFileName(inputFileName, host) {
 		return ""
 	}
 	outputFileName := GetOutputJSFileNameWorker(inputFileName, options, host)
-	if !tspath.FileExtensionIs(outputFileName, tspath.ExtensionJson) ||
-		tspath.ComparePaths(inputFileName, outputFileName, tspath.ComparePathsOptions{
-			CurrentDirectory:          host.GetCurrentDirectory(),
-			UseCaseSensitiveFileNames: host.UseCaseSensitiveFileNames(),
-		}) != 0 {
+	if !outputFileName.ExtensionIs(tspath.ExtensionJson) ||
+		host.CaseSensitivity().CompareFilePaths(inputFileName, outputFileName) != 0 {
 		return outputFileName
 	}
+
 	return ""
 }
 
-func GetOutputJSFileNameWorker(inputFileName string, options *core.CompilerOptions, host OutputPathsHost) string {
-	return tspath.ChangeExtension(
-		getOutputPathWithoutChangingExtension(inputFileName, options.OutDir, host),
-		GetOutputExtension(inputFileName, options.Jsx),
-	)
+func isContentMappedFileName(fileName tspath.RootedFilePath, host OutputPathsHost) bool {
+	return host.ContentMapperExtensionForFileName(fileName) != ""
 }
 
-func GetOutputDeclarationFileNameWorker(inputFileName string, options *core.CompilerOptions, host OutputPathsHost) string {
+func GetOutputJSFileNameWorker(inputFileName tspath.RootedFilePath, options *core.CompilerOptions, host OutputPathsHost) tspath.RootedFilePath {
+	return getOutputFileNameWithoutChangingExtension(inputFileName, options.OutDir, host).
+		ChangeExtension(GetOutputExtensionForFileName(inputFileName, options.Jsx))
+}
+
+func GetOutputDeclarationFileNameWorker(inputFileName tspath.RootedFilePath, options *core.CompilerOptions, host OutputPathsHost) tspath.RootedFilePath {
 	dir := options.DeclarationDir
 	if len(dir) == 0 {
 		dir = options.OutDir
 	}
-	return tspath.ChangeExtension(
-		getOutputPathWithoutChangingExtension(inputFileName, dir, host),
-		tspath.GetDeclarationEmitExtensionForPath(inputFileName),
-	)
+	path := getOutputFileNameWithoutChangingExtension(inputFileName, dir, host)
+	return changeToDeclarationExtensionForSource(path, inputFileName, host)
+}
+
+func GetExternalOutputFileName(inputFileName tspath.RootedFilePath, options *core.CompilerOptions, host OutputPathsHost) tspath.RootedFilePath {
+	extension := host.ContentMapperExtensionForFileName(inputFileName)
+	if extension == "" {
+		return ""
+	}
+	outputPath := getOutputFileNameWithoutChangingExtension(inputFileName, options.OutDir, host)
+	rewritten, ok := rewriteContentMapperExtension(outputPath, extension, host)
+	if !ok {
+		return ""
+	}
+	return rewritten
 }
 
 func GetOutputExtension(fileName string, jsx core.JsxEmit) string {
@@ -121,83 +162,111 @@ func GetOutputExtension(fileName string, jsx core.JsxEmit) string {
 	}
 }
 
-func GetDeclarationEmitOutputFilePath(file string, options *core.CompilerOptions, host OutputPathsHost) string {
-	var outputDir *string
+func GetOutputExtensionForFileName(fileName tspath.RootedFilePath, jsx core.JsxEmit) string {
+	return GetOutputExtension(fileName.AsString(), jsx)
+}
+
+func getDeclarationEmitOutputFilePathForFileName(file tspath.RootedFilePath, options *core.CompilerOptions, host OutputPathsHost) tspath.RootedFilePath {
+	var outputDir tspath.RootedDirectoryPath
 	if len(options.DeclarationDir) > 0 {
-		outputDir = &options.DeclarationDir
+		outputDir = options.DeclarationDir
 	} else if len(options.OutDir) > 0 {
-		outputDir = &options.OutDir
+		outputDir = options.OutDir
 	}
 
-	var path string
-	if outputDir != nil {
-		path = GetSourceFilePathInNewDirWorker(file, *outputDir, host.GetCurrentDirectory(), host.CommonSourceDirectory(), host.UseCaseSensitiveFileNames())
-	} else {
-		path = file
+	if outputDir != "" {
+		return changeToDeclarationExtensionForSource(
+			GetSourceFileNameInNewDir(
+				file,
+				outputDir,
+				host.CommonSourceDirectory(),
+				host.CaseSensitivity(),
+			),
+			file,
+			host,
+		)
 	}
-	declarationExtension := tspath.GetDeclarationEmitExtensionForPath(path)
-	return tspath.RemoveFileExtension(path) + declarationExtension
+	return ChangeToDeclarationExtension(file, host)
 }
 
-func GetSourceFilePathInNewDir(fileName string, newDirPath string, currentDirectory string, commonSourceDirectory string, useCaseSensitiveFileNames bool) string {
-	sourceFilePath := tspath.GetNormalizedAbsolutePath(fileName, currentDirectory)
-	commonSourceDirectory = tspath.EnsureTrailingDirectorySeparator(commonSourceDirectory)
-	isSourceFileInCommonSourceDirectory := tspath.ContainsPath(commonSourceDirectory, sourceFilePath, tspath.ComparePathsOptions{
-		UseCaseSensitiveFileNames: useCaseSensitiveFileNames,
-		CurrentDirectory:          currentDirectory,
-	})
-	if isSourceFileInCommonSourceDirectory {
-		sourceFilePath = sourceFilePath[len(commonSourceDirectory):]
-	}
-	return tspath.CombinePaths(newDirPath, sourceFilePath)
+func ChangeToDeclarationExtension(path tspath.RootedFilePath, host OutputPathsHost) tspath.RootedFilePath {
+	return changeToDeclarationExtensionForSource(path, path, host)
 }
 
-func getOutputPathWithoutChangingExtension(inputFileName string, outputDirectory string, host OutputPathsHost) string {
-	if len(outputDirectory) > 0 {
-		return tspath.ResolvePath(outputDirectory, tspath.GetRelativePathFromDirectory(host.CommonSourceDirectory(), inputFileName, tspath.ComparePathsOptions{
-			UseCaseSensitiveFileNames: host.UseCaseSensitiveFileNames(),
-			CurrentDirectory:          host.GetCurrentDirectory(),
-		}))
+func rewriteContentMapperExtension(path tspath.RootedFilePath, extension string, host OutputPathsHost) (tspath.RootedFilePath, bool) {
+	rewrites := contentmapper.FilterExtensionRewrites(host.ContentMapperExtensionRewrites(), extension, host.CaseSensitivity())
+	return path.RewriteExtension(rewrites, host.CaseSensitivity())
+}
+
+func changeToDeclarationExtensionForSource(path, source tspath.RootedFilePath, host OutputPathsHost) tspath.RootedFilePath {
+	extension := host.ContentMapperExtensionForFileName(source)
+	if extension == "" {
+		return changeToDeclarationExtension(path)
+	}
+	if rewritten, ok := rewriteContentMapperExtension(path, extension, host); ok {
+		return changeToDeclarationExtension(rewritten)
+	}
+	return path.RemoveExtension(extension).AppendSuffix(".d" + extension + ".ts")
+}
+
+func changeToDeclarationExtension(path tspath.RootedFilePath) tspath.RootedFilePath {
+	pathWithoutExtension := path.RemoveFileExtension()
+	if pathWithoutExtension.AsString() == path.AsString() {
+		if extension := path.AnyExtension(nil, tspath.CaseSensitive); extension != "" {
+			pathWithoutExtension = path.RemoveExtension(extension)
+		}
+	}
+	return pathWithoutExtension.AppendSuffix(path.DeclarationEmitExtension())
+}
+
+func getOutputFileNameWithoutChangingExtension(inputFileName tspath.RootedFilePath, outputDirectory tspath.RootedDirectoryPath, host OutputPathsHost) tspath.RootedFilePath {
+	if outputDirectory != "" {
+		relativePath, ok := host.CaseSensitivity().RelativePathFromDirectory(
+			host.CommonSourceDirectory(),
+			inputFileName,
+		)
+		if !ok {
+			return inputFileName
+		}
+
+		return outputDirectory.ResolveRelativeFile(relativePath)
 	}
 	return inputFileName
 }
 
-func GetSourceFilePathInNewDirWorker(fileName string, newDirPath string, currentDirectory string, commonSourceDirectory string, useCaseSensitiveFileNames bool) string {
-	sourceFilePath := tspath.GetNormalizedAbsolutePath(fileName, currentDirectory)
-	commonDir := tspath.GetCanonicalFileName(commonSourceDirectory, useCaseSensitiveFileNames)
-	canonFile := tspath.GetCanonicalFileName(sourceFilePath, useCaseSensitiveFileNames)
-	isSourceFileInCommonSourceDirectory := strings.HasPrefix(canonFile, commonDir)
-	if isSourceFileInCommonSourceDirectory {
-		sourceFilePath = sourceFilePath[len(commonSourceDirectory):]
+func GetSourceFileNameInNewDir(fileName tspath.RootedFilePath, newDirPath tspath.RootedDirectoryPath, commonSourceDirectory tspath.RootedDirectoryPath, caseSensitivity tspath.CaseSensitivity) tspath.RootedFilePath {
+	if fileName.AsPath() == commonSourceDirectory.AsPath() {
+		return fileName
 	}
-	return tspath.CombinePaths(newDirPath, sourceFilePath)
+	if relativePath, ok := caseSensitivity.RelativeFilePathFromDirectory(commonSourceDirectory, fileName); ok {
+		return newDirPath.ResolveRelativeFile(relativePath)
+	}
+	return fileName
 }
 
-func getOwnEmitOutputFilePath(fileName string, options *core.CompilerOptions, host OutputPathsHost, extension string) string {
-	var emitOutputFilePathWithoutExtension string
+func getOwnEmitOutputFilePathForFileName(fileName tspath.RootedFilePath, options *core.CompilerOptions, host OutputPathsHost, extension string) tspath.RootedFilePath {
+	var emitOutputFilePath tspath.RootedFilePath
 	if len(options.OutDir) > 0 {
-		currentDirectory := host.GetCurrentDirectory()
-		emitOutputFilePathWithoutExtension = tspath.RemoveFileExtension(GetSourceFilePathInNewDir(
+		emitOutputFilePath = GetSourceFileNameInNewDir(
 			fileName,
 			options.OutDir,
-			currentDirectory,
 			host.CommonSourceDirectory(),
-			host.UseCaseSensitiveFileNames(),
-		))
+			host.CaseSensitivity(),
+		)
 	} else {
-		emitOutputFilePathWithoutExtension = tspath.RemoveFileExtension(fileName)
+		emitOutputFilePath = fileName
 	}
-	return emitOutputFilePathWithoutExtension + extension
+	return emitOutputFilePath.RemoveFileExtension().AppendSuffix(extension)
 }
 
-func GetSourceMapFilePath(jsFilePath string, options *core.CompilerOptions) string {
+func GetSourceMapFilePath(jsFilePath tspath.RootedFilePath, options *core.CompilerOptions) tspath.RootedFilePath {
 	if options.SourceMap.IsTrue() && !options.InlineSourceMap.IsTrue() {
-		return jsFilePath + ".map"
+		return jsFilePath.AppendSuffix(".map")
 	}
 	return ""
 }
 
-func GetBuildInfoFileName(options *core.CompilerOptions, opts tspath.ComparePathsOptions) string {
+func GetBuildInfoFileName(options *core.CompilerOptions, caseSensitivity tspath.CaseSensitivity) tspath.RootedFilePath {
 	if !options.IsIncremental() && !options.Build.IsTrue() {
 		return ""
 	}
@@ -207,16 +276,21 @@ func GetBuildInfoFileName(options *core.CompilerOptions, opts tspath.ComparePath
 	if options.ConfigFilePath == "" {
 		return ""
 	}
-	configFileExtensionLess := tspath.RemoveFileExtension(options.ConfigFilePath)
-	var buildInfoExtensionLess string
+	configFileName := options.ConfigFilePath
+	var buildInfoFileName tspath.RootedFilePath
 	if options.OutDir != "" {
 		if options.RootDir != "" {
-			buildInfoExtensionLess = tspath.ResolvePath(options.OutDir, tspath.GetRelativePathFromDirectory(options.RootDir, configFileExtensionLess, opts))
+			relativePath, ok := caseSensitivity.RelativePathFromDirectory(options.RootDir, configFileName)
+			if ok {
+				buildInfoFileName = options.OutDir.ResolveRelativeFile(relativePath)
+			} else {
+				buildInfoFileName = configFileName
+			}
 		} else {
-			buildInfoExtensionLess = tspath.CombinePaths(options.OutDir, tspath.GetBaseFileName(configFileExtensionLess))
+			buildInfoFileName = options.OutDir.ResolveFile(configFileName.BaseName())
 		}
 	} else {
-		buildInfoExtensionLess = configFileExtensionLess
+		buildInfoFileName = configFileName
 	}
-	return buildInfoExtensionLess + tspath.ExtensionTsBuildInfo
+	return buildInfoFileName.RemoveFileExtension().AppendSuffix(tspath.ExtensionTsBuildInfo)
 }

@@ -5,6 +5,7 @@ import (
 	"github.com/buke/typescript-go-internal/v7/pkg/binder"
 	"github.com/buke/typescript-go-internal/v7/pkg/core"
 	"github.com/buke/typescript-go-internal/v7/pkg/printer"
+	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 )
 
 type chainedTransformer struct {
@@ -24,11 +25,14 @@ func (ch *chainedTransformer) visit(node *ast.Node) *ast.Node {
 }
 
 type TransformOptions struct {
-	Context                   *printer.EmitContext
-	CompilerOptions           *core.CompilerOptions
-	Resolver                  binder.ReferenceResolver
-	EmitResolver              printer.EmitResolver
-	GetEmitModuleFormatOfFile func(file ast.HasFileName) core.ModuleKind
+	Context                           *printer.EmitContext
+	CompilerOptions                   *core.CompilerOptions
+	Resolver                          binder.ReferenceResolver
+	EmitResolver                      printer.EmitResolver
+	GetEmitModuleFormatOfFile         func(file ast.HasFileName) core.ModuleKind
+	ContentMapperExtensionRewrites    []tspath.ExtensionRewrite
+	ContentMapperExtensionForFileName func(tspath.RootedFilePath) string
+	CaseSensitivity                   tspath.CaseSensitivity
 }
 
 type TransformerFactory = func(opt *TransformOptions) *Transformer

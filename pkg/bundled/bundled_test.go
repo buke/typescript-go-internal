@@ -3,11 +3,10 @@ package bundled_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/buke/typescript-go-internal/v7/pkg/bundled"
-	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
-	"github.com/buke/typescript-go-internal/v7/pkg/vfs"
 	"github.com/buke/typescript-go-internal/v7/pkg/vfs/osvfs"
 	"gotest.tools/v3/assert"
 )
@@ -31,18 +30,7 @@ func TestEmbeddedLibs(t *testing.T) {
 
 	fs := bundled.WrapFS(osvfs.FS())
 
-	var files []string
-
-	err := fs.WalkDir(bundled.LibPath(), func(path string, d vfs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() {
-			files = append(files, tspath.GetBaseFileName(path))
-		}
-		return nil
-	})
-	assert.NilError(t, err)
-
+	files := fs.GetAccessibleEntries(bundled.LibPath()).Files
+	slices.Sort(files)
 	assert.DeepEqual(t, files, bundled.LibNames)
 }

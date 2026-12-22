@@ -2,6 +2,7 @@ package moduletransforms
 
 import (
 	"github.com/buke/typescript-go-internal/v7/pkg/ast"
+	"github.com/buke/typescript-go-internal/v7/pkg/contentmapper"
 	"github.com/buke/typescript-go-internal/v7/pkg/core"
 	"github.com/buke/typescript-go-internal/v7/pkg/outputpaths"
 	"github.com/buke/typescript-go-internal/v7/pkg/printer"
@@ -19,13 +20,27 @@ func isDeclarationNameOfEnumOrNamespace(emitContext *printer.EmitContext, node *
 	return false
 }
 
-func rewriteModuleSpecifier(emitContext *printer.EmitContext, node *ast.Expression, compilerOptions *core.CompilerOptions) *ast.Expression {
-	if node == nil || !ast.IsStringLiteral(node) || !core.ShouldRewriteModuleSpecifier(node.Text(), compilerOptions) {
+func rewriteModuleSpecifier(emitContext *printer.EmitContext, node *ast.Expression, compilerOptions *core.CompilerOptions, rewrites []tspath.ExtensionRewrite, caseSensitivity tspath.CaseSensitivity, sourceFile *ast.SourceFile, getMapperExtension func(tspath.RootedFilePath) string) *ast.Expression {
+	if node == nil || !ast.IsStringLiteralLike(node) || !compilerOptions.RewriteRelativeImportExtensions.IsTrue() {
 		return node
 	}
-	updatedText := tspath.ChangeExtension(node.Text(), outputpaths.GetOutputExtension(node.Text(), compilerOptions.Jsx))
+	specifier := tspath.ToModuleSpecifier(node.Text())
+	rewrites = contentmapper.RewritesForImport(rewrites, sourceFile.FileName(), specifier, getMapperExtension, caseSensitivity)
+	if !specifier.ShouldRewriteExtension(rewrites, caseSensitivity) {
+		return node
+	}
+	updatedSpecifier, rewritten := specifier.RewriteExtension(rewrites, caseSensitivity)
+	updatedText := updatedSpecifier.AsString()
+	if !rewritten {
+		updatedText = tspath.ChangeExtension(node.Text(), outputpaths.GetOutputExtension(node.Text(), compilerOptions.Jsx))
+	}
 	if updatedText != node.Text() {
-		updated := emitContext.Factory.NewStringLiteral(updatedText, node.AsStringLiteral().TokenFlags)
+		var updated *ast.Expression
+		if ast.IsStringLiteral(node) {
+			updated = emitContext.Factory.NewStringLiteral(updatedText, node.AsStringLiteral().TokenFlags)
+		} else {
+			updated = emitContext.Factory.NewNoSubstitutionTemplateLiteral(updatedText, node.AsNoSubstitutionTemplateLiteral().TemplateFlags)
+		}
 		emitContext.SetOriginal(updated, node)
 		emitContext.AssignCommentAndSourceMapRanges(updated, node)
 		return updated

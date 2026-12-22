@@ -55,7 +55,8 @@ func getScanStartPosition(enclosingNode *ast.Node, originalRange core.TextRange,
 		return start
 	}
 
-	precedingToken := astnav.FindPrecedingToken(sourceFile, originalRange.Pos())
+	// exclude JSDoc so the scan never starts inside a JSDoc comment
+	precedingToken := astnav.FindPrecedingTokenEx(sourceFile, originalRange.Pos(), nil /*startNode*/, true /*excludeJSDoc*/)
 	if precedingToken == nil {
 		// no preceding token found - start from the beginning of enclosing node
 		return enclosingNode.Pos()
@@ -346,10 +347,9 @@ func (w *formatSpanWorker) processChildNode(
 ) int {
 	debug.Assert(!ast.NodeIsSynthesized(child))
 
-	if ast.NodeIsMissing(child) || isGrammarError(parent, child) || child.Flags&ast.NodeFlagsReparsed != 0 {
+	if ast.NodeIsMissing(child) || child.Flags&ast.NodeFlagsReparsed != 0 {
 		return inheritedIndentation
 	}
-
 	childStartPos := scanner.GetTokenPosOfNode(child, w.sourceFile, false)
 	childStartLine := scanner.GetECMALineOfPosition(w.sourceFile, childStartPos)
 
@@ -358,10 +358,11 @@ func (w *formatSpanWorker) processChildNode(
 		undecoratedChildStartLine = scanner.GetECMALineOfPosition(w.sourceFile, getNonDecoratorTokenPosOfNode(child, w.sourceFile))
 	}
 
+	isErrorMemberListElement := child.Flags&ast.NodeFlagsThisNodeHasError != 0 && isMemberListElement(parent, child)
 	// if child is a list item - try to get its indentation, only if parent is within the original range.
 	childIndentationAmount := -1
 
-	if isListItem && parent.Loc.ContainedBy(w.originalRange) {
+	if !isErrorMemberListElement && isListItem && parent.Loc.ContainedBy(w.originalRange) {
 		childIndentationAmount = w.tryComputeIndentationForListItem(childStartPos, child.End(), parentStartLine, w.originalRange, inheritedIndentation)
 		if childIndentationAmount != -1 {
 			inheritedIndentation = childIndentationAmount
@@ -416,7 +417,13 @@ func (w *formatSpanWorker) processChildNode(
 	if child.Kind == ast.KindDecorator {
 		effectiveParentStartLine = childStartLine
 	}
-	childIndentation, delta := w.computeIndentation(child, childStartLine, childIndentationAmount, node, parentDynamicIndentation, effectiveParentStartLine)
+	childIndentation := 0
+	delta := 0
+	if isErrorMemberListElement {
+		childIndentation = w.getCurrentIndentationAtPosition(childStartPos)
+	} else {
+		childIndentation, delta = w.computeIndentation(child, childStartLine, childIndentationAmount, node, parentDynamicIndentation, effectiveParentStartLine)
+	}
 
 	w.processNode(child, w.childContextNode, childStartLine, undecoratedChildStartLine, childIndentation, delta)
 
@@ -477,8 +484,7 @@ func (w *formatSpanWorker) processChildNodes(
 					// }: {};
 					indentationOnListStartToken = w.indentationOnLastIndentedLine
 				} else {
-					startLinePosition := GetLineStartPositionForPosition(tokenInfo.token.Loc.Pos(), w.sourceFile)
-					indentationOnListStartToken = FindFirstNonWhitespaceColumn(startLinePosition, tokenInfo.token.Loc.Pos(), w.sourceFile, w.formattingContext.Options)
+					indentationOnListStartToken = w.getCurrentIndentationAtPosition(tokenInfo.token.Loc.Pos())
 				}
 
 				listDynamicIndentation = w.getDynamicIndentation(parent, parentStartLine, indentationOnListStartToken, w.formattingContext.Options.IndentSize)
@@ -535,6 +541,11 @@ func (w *formatSpanWorker) executeProcessNodeVisitor(node *ast.Node, indenter *d
 	w.visitingUndecoratedNodeStartLine = oldUndecoratedStart
 }
 
+func (w *formatSpanWorker) getCurrentIndentationAtPosition(pos int) int {
+	startLinePosition := GetLineStartPositionForPosition(pos, w.sourceFile)
+	return FindFirstNonWhitespaceColumn(startLinePosition, pos, w.sourceFile, w.formattingContext.Options)
+}
+
 func (w *formatSpanWorker) computeIndentation(node *ast.Node, startLine int, inheritedIndentation int, parent *ast.Node, parentDynamicIndentation *dynamicIndenter, effectiveParentStartLine int) (indentation int, delta int) {
 	delta = 0
 	if ShouldIndentChildNode(w.formattingContext.Options, node, nil, nil) {
@@ -587,8 +598,7 @@ func (w *formatSpanWorker) tryComputeIndentationForListItem(startPos int, endPos
 		}
 	} else {
 		startLine := scanner.GetECMALineOfPosition(w.sourceFile, startPos)
-		startLinePosition := GetLineStartPositionForPosition(startPos, w.sourceFile)
-		column := FindFirstNonWhitespaceColumn(startLinePosition, startPos, w.sourceFile, w.formattingContext.Options)
+		column := w.getCurrentIndentationAtPosition(startPos)
 		if startLine != parentStartLine || startPos == column {
 			// Use the base indent size if it is greater than
 			// the indentation of the inherited predecessor.
@@ -649,8 +659,8 @@ func (w *formatSpanWorker) processPair(currentItem TextRangeWithKind, currentSta
 	if len(w.currentRules) > 0 {
 		// Apply rules in reverse order so that higher priority rules (which are first in the array)
 		// win in a conflict with lower priority rules.
-		for i := len(w.currentRules) - 1; i >= 0; i-- {
-			rule := w.currentRules[i]
+		for _, rule := range slices.Backward(w.currentRules) {
+
 			lineAction = w.applyRuleEdits(rule, previousItem, previousStartLine, currentItem, currentStartLine)
 			if dynamicIndentation != nil {
 				switch lineAction {
@@ -1190,12 +1200,10 @@ func (i *dynamicIndenter) shouldAddDelta(line int, kind ast.Kind, container *ast
 		case ast.KindJsxOpeningElement, ast.KindJsxClosingElement, ast.KindJsxSelfClosingElement:
 			return false
 		}
-		break
 	case ast.KindOpenBracketToken, ast.KindCloseBracketToken:
 		if container.Kind != ast.KindMappedType {
 			return false
 		}
-		break
 	}
 	// if token line equals to the line of containing node (this is a first token in the node) - use node indentation
 	return i.nodeStartLine != line &&
@@ -1219,7 +1227,7 @@ func getFirstNonDecoratorTokenOfNode(node *ast.Node) ast.Kind {
 	case ast.KindFunctionDeclaration:
 		return ast.KindFunctionKeyword
 	case ast.KindEnumDeclaration:
-		return ast.KindEnumDeclaration
+		return ast.KindEnumKeyword
 	case ast.KindGetAccessor:
 		return ast.KindGetKeyword
 	case ast.KindSetAccessor:

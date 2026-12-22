@@ -33,28 +33,29 @@ type commandLineParser struct {
 	workerDiagnostics *ParseCommandLineWorkerDiagnostics
 	optionsMap        *NameMap
 	fs                vfs.FS
-	currentDirectory  string
+	currentDirectory  tspath.RootedDirectoryPath
 	options           *collections.OrderedMap[string, any]
 	fileNames         []string
 	errors            []*ast.Diagnostic
+	responseFileStack collections.Set[tspath.PathKey]
 }
 
 func ParseCommandLine(
 	commandLine []string,
-	host ParseConfigHost,
+	fs vfs.FS,
+	currentDirectory tspath.RootedDirectoryPath,
 ) *ParsedCommandLine {
 	if commandLine == nil {
 		commandLine = []string{}
 	}
-	parser := parseCommandLineWorker(CompilerOptionsDidYouMeanDiagnostics, commandLine, host.FS(), host.GetCurrentDirectory())
-	optionsWithAbsolutePaths := convertToOptionsWithAbsolutePaths(parser.options.Clone(), CommandLineCompilerOptionsMap, host.GetCurrentDirectory())
-	compilerOptions := convertMapToOptions(optionsWithAbsolutePaths, &compilerOptionsParser{&core.CompilerOptions{}}).CompilerOptions
-	watchOptions := convertMapToOptions(optionsWithAbsolutePaths, &watchOptionsParser{&core.WatchOptions{}}).WatchOptions
-	result := NewParsedCommandLine(compilerOptions, parser.fileNames, tspath.ComparePathsOptions{
-		UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-		CurrentDirectory:          host.GetCurrentDirectory(),
-	})
-	result.ParsedConfig.WatchOptions = watchOptions
+	parser := parseCommandLineWorker(CompilerOptionsDidYouMeanDiagnostics, commandLine, fs, currentDirectory)
+	options := convertToOptionsWithAbsolutePaths(parser.options.Clone(), CommandLineCompilerOptionsMap, currentDirectory)
+	compilerOptions := convertMapToOptions(options, &compilerOptionsParser{CompilerOptions: &core.CompilerOptions{}}).CompilerOptions
+	caseSensitivity := fs.CaseSensitivity()
+	result := NewParsedCommandLine(compilerOptions, core.Map(parser.fileNames, func(fileName string) tspath.RootedFilePath {
+		return tspath.ToRootedFilePath(fileName, currentDirectory)
+	}), nil, currentDirectory, caseSensitivity)
+	result.rootFileNamesForDiagnostics = parser.fileNames
 	result.Errors = parser.errors
 	result.Raw = parser.options
 	return result
@@ -62,12 +63,13 @@ func ParseCommandLine(
 
 func ParseBuildCommandLine(
 	commandLine []string,
-	host ParseConfigHost,
+	fs vfs.FS,
+	currentDirectory tspath.RootedDirectoryPath,
 ) *ParsedBuildCommandLine {
 	if commandLine == nil {
 		commandLine = []string{}
 	}
-	parser := parseCommandLineWorker(buildOptionsDidYouMeanDiagnostics, commandLine, host.FS(), host.GetCurrentDirectory())
+	parser := parseCommandLineWorker(buildOptionsDidYouMeanDiagnostics, commandLine, fs, currentDirectory)
 	compilerOptions := &core.CompilerOptions{}
 	for key, value := range parser.options.Entries() {
 		buildOption := BuildNameMap.Get(key)
@@ -78,15 +80,11 @@ func ParseBuildCommandLine(
 	result := &ParsedBuildCommandLine{
 		BuildOptions:    convertMapToOptions(parser.options, &buildOptionsParser{&core.BuildOptions{}}).BuildOptions,
 		CompilerOptions: compilerOptions,
-		WatchOptions:    convertMapToOptions(parser.options, &watchOptionsParser{&core.WatchOptions{}}).WatchOptions,
 		Projects:        parser.fileNames,
 		Errors:          parser.errors,
 		Raw:             parser.options,
 
-		comparePathsOptions: tspath.ComparePathsOptions{
-			UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
-			CurrentDirectory:          host.GetCurrentDirectory(),
-		},
+		currentDirectory: currentDirectory,
 	}
 
 	if len(result.Projects) == 0 {
@@ -115,7 +113,7 @@ func parseCommandLineWorker(
 	parseCommandLineWithDiagnostics *ParseCommandLineWorkerDiagnostics,
 	commandLine []string,
 	fs vfs.FS,
-	currentDirectory string,
+	currentDirectory tspath.RootedDirectoryPath,
 ) *commandLineParser {
 	parser := &commandLineParser{
 		fs:                fs,
@@ -147,12 +145,7 @@ func (p *commandLineParser) parseStrings(args []string) {
 			if opt != nil {
 				i = p.parseOptionValue(args, i, opt, p.workerDiagnostics.OptionTypeMismatchDiagnostic)
 			} else {
-				watchOpt := WatchNameMap.GetOptionDeclarationFromName(inputOptionName, true /*allowShort*/)
-				if watchOpt != nil {
-					i = p.parseOptionValue(args, i, watchOpt, watchOptionsDidYouMeanDiagnostics.OptionTypeMismatchDiagnostic)
-				} else {
-					p.errors = append(p.errors, p.createUnknownOptionError(inputOptionName, s, nil, nil))
-				}
+				p.errors = append(p.errors, p.createUnknownOptionError(inputOptionName, s, nil, nil))
 			}
 		default:
 			p.fileNames = append(p.fileNames, s)
@@ -166,8 +159,18 @@ func getInputOptionName(input string) string {
 }
 
 func (p *commandLineParser) parseResponseFile(fileName string) {
-	fileName = tspath.GetNormalizedAbsolutePath(fileName, p.currentDirectory)
-	fileContents, errors := tryReadFile(fileName, func(fileName string) (string, bool) {
+	typedFileName := tspath.RootedFilePathFromPath(p.currentDirectory.AsPath())
+	if fileName != "" {
+		typedFileName = tspath.ToRootedFilePath(fileName, p.currentDirectory)
+	}
+	path := p.fs.CaseSensitivity().PathKey(typedFileName.AsPath())
+	if p.responseFileStack.Has(path) {
+		return
+	}
+	p.responseFileStack.Add(path)
+	defer p.responseFileStack.Delete(path)
+
+	fileContents, errors := tryReadFile(typedFileName, func(fileName tspath.RootedFilePath) (string, bool) {
 		if p.fs == nil {
 			return "", false
 		}
@@ -204,7 +207,7 @@ func (p *commandLineParser) parseResponseFile(fileName string) {
 				p.errors = append(p.errors, ast.NewCompilerDiagnostic(diagnostics.Unterminated_quoted_string_in_response_file_0, fileName))
 			}
 		} else {
-			for text[pos] > ' ' {
+			for pos < textLength && text[pos] > ' ' {
 				pos++
 			}
 			args = append(args, string(text[start:pos]))
@@ -213,7 +216,7 @@ func (p *commandLineParser) parseResponseFile(fileName string) {
 	p.parseStrings(args)
 }
 
-func tryReadFile(fileName string, readFile func(string) (string, bool), errors []*ast.Diagnostic) (string, []*ast.Diagnostic) {
+func tryReadFile(fileName tspath.RootedFilePath, readFile func(tspath.RootedFilePath) (string, bool), errors []*ast.Diagnostic) (string, []*ast.Diagnostic) {
 	// this function adds a compiler diagnostic if the file cannot be read
 	text, e := readFile(fileName)
 
@@ -221,7 +224,7 @@ func tryReadFile(fileName string, readFile func(string) (string, bool), errors [
 		// !!! Divergence: the returned error will not give a useful message
 		// errors = append(errors, ast.NewCompilerDiagnostic(diagnostics.Cannot_read_file_0_Colon_1, *e));
 		text = ""
-		errors = append(errors, ast.NewCompilerDiagnostic(diagnostics.Cannot_read_file_0, fileName))
+		errors = append(errors, ast.NewCompilerDiagnostic(diagnostics.Cannot_read_file_0, fileName.AsString()))
 	}
 	return text, errors
 }
@@ -232,6 +235,13 @@ func (p *commandLineParser) parseOptionValue(
 	opt *CommandLineOption,
 	diag *diagnostics.Message,
 ) int {
+	if opt.Name == "runExternalCode" && p.responseFileStack.Len() > 0 {
+		p.errors = append(p.errors, ast.NewCompilerDiagnostic(diagnostics.Option_0_can_only_be_specified_on_command_line, opt.Name))
+		if i < len(args) && (args[i] == "true" || args[i] == "false" || args[i] == "null") {
+			i++
+		}
+		return i
+	}
 	if opt.IsTSConfigOnly && i <= len(args) {
 		optValue := ""
 		if i < len(args) {
@@ -302,7 +312,9 @@ func (p *commandLineParser) parseOptionValue(
 				}
 			case "string":
 				val, err := validateJsonOptionValue(opt, args[i], nil, nil)
-				if err == nil {
+				if path, ok := val.(string); ok && err == nil && opt.PathKind.IsRooted() && isNetworkPathValue(path, p.currentDirectory) {
+					p.errors = append(p.errors, ast.NewCompilerDiagnostic(diagnostics.Network_path_0_is_not_supported, path))
+				} else if err == nil {
 					p.options.Set(opt.Name, val)
 				} else {
 					p.errors = append(p.errors, err...)

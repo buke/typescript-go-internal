@@ -2,6 +2,7 @@ package ls
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/buke/typescript-go-internal/v7/pkg/ast"
 	"github.com/buke/typescript-go-internal/v7/pkg/checker"
@@ -13,6 +14,7 @@ import (
 	"github.com/buke/typescript-go-internal/v7/pkg/ls/change"
 	"github.com/buke/typescript-go-internal/v7/pkg/ls/lsutil"
 	"github.com/buke/typescript-go-internal/v7/pkg/nodebuilder"
+	"github.com/buke/typescript-go-internal/v7/pkg/scanner"
 )
 
 type preserveOptionalFlags int
@@ -49,18 +51,19 @@ func (f *missingMemberFixer) createNodeBuilder() (*checker.NodeBuilder, map[*ast
 	return nodeBuilder, idToSymbol
 }
 
-func (f *missingMemberFixer) createMemberFromSymbol(symbol *ast.Symbol, enclosingDeclaration *ast.Node, sourceFile *ast.SourceFile, body *ast.FunctionBody, preserveOptional preserveOptionalFlags) []*ast.Node {
-	declarations := symbol.Declarations
+func (f *missingMemberFixer) createMemberFromSymbol(symbol *ast.Symbol, enclosingDeclaration *ast.Node, sourceFile *ast.SourceFile, body *ast.FunctionBody, preserveOptional preserveOptionalFlags, abstract bool) []*ast.Node {
+	declarations := symbol.Declarations()
 	declaration := core.FirstOrNil(declarations)
 
 	quotePreference := lsutil.GetQuotePreference(sourceFile, f.preferences)
 	ambient := enclosingDeclaration.Flags&ast.NodeFlagsAmbient != 0
-	optional := symbol.Flags&ast.SymbolFlagsOptional != 0
+	signatureOnly := ambient || abstract
+	optional := symbol.Flags()&ast.SymbolFlagsOptional != 0
 	kind := ast.KindPropertySignature
 	if declaration != nil {
 		kind = declaration.Kind
 	}
-	declarationName := createDeclarationName(f.changeTracker.NodeFactory, f.typeChecker, symbol, declaration)
+	declarationName := createDeclarationName(f.changeTracker.NodeFactory, f.typeChecker, symbol, declaration, quotePreference)
 	modifiers := f.createModifiers(symbol, declaration)
 
 	flags := nodebuilder.FlagsNoTruncation
@@ -83,7 +86,7 @@ func (f *missingMemberFixer) createMemberFromSymbol(symbol *ast.Symbol, enclosin
 
 	case ast.KindGetAccessor, ast.KindSetAccessor:
 		nodeBuilder, idToSymbol := f.createNodeBuilder()
-		accessors := ast.GetAllAccessorDeclarations(symbol.Declarations, declaration)
+		accessors := ast.GetAllAccessorDeclarations(symbol.Declarations(), declaration)
 		var orderedAccessors []*ast.Node
 		if accessors.SecondAccessor == nil {
 			orderedAccessors = append(orderedAccessors, accessors.FirstAccessor)
@@ -97,7 +100,7 @@ func (f *missingMemberFixer) createMemberFromSymbol(symbol *ast.Symbol, enclosin
 					nodes,
 					f.changeTracker.NodeFactory.NewGetAccessorDeclaration(
 						modifiers, createPropertyName(f.changeTracker.NodeFactory, declarationName, quotePreference),
-						nil /*typeParameters*/, nil /*parameters*/, f.createTypeNode(t, enclosingDeclaration, flags, nodeBuilder, idToSymbol), nil /*fullSignature*/, f.createBody(body, ambient, quotePreference),
+						nil /*typeParameters*/, nil /*parameters*/, f.createTypeNode(t, enclosingDeclaration, flags, nodeBuilder, idToSymbol), nil /*fullSignature*/, f.createBody(body, quotePreference, signatureOnly),
 					),
 				)
 			}
@@ -108,12 +111,11 @@ func (f *missingMemberFixer) createMemberFromSymbol(symbol *ast.Symbol, enclosin
 					panic("Expected set accessor to have a parameter.")
 				}
 
-				nodes = append(
-					nodes, f.changeTracker.NodeFactory.NewSetAccessorDeclaration(
-						modifiers, createPropertyName(f.changeTracker.NodeFactory, declarationName, quotePreference),
-						nil /*typeParameters*/, createDummyParameters(f.changeTracker.NodeFactory, 1, []string{parameter.Name().Text()}, []*ast.TypeNode{f.createTypeNode(t, enclosingDeclaration, flags, nodeBuilder, idToSymbol)}, 1, ast.IsInJSFile(enclosingDeclaration)),
-						nil /*type*/, nil /*fullSignature*/, f.createBody(body, ambient, quotePreference),
-					),
+				nodes = append(nodes, f.changeTracker.NodeFactory.NewSetAccessorDeclaration(
+					modifiers, createPropertyName(f.changeTracker.NodeFactory, declarationName, quotePreference),
+					nil /*typeParameters*/, createDummyParameters(f.changeTracker.NodeFactory, 1, []string{parameter.Name().Text()}, []*ast.TypeNode{f.createTypeNode(t, enclosingDeclaration, flags, nodeBuilder, idToSymbol)}, 1, ast.IsInJSFile(enclosingDeclaration)),
+					nil /*type*/, nil /*fullSignature*/, f.createBody(body, quotePreference, signatureOnly),
+				),
 				)
 			}
 		}
@@ -127,7 +129,7 @@ func (f *missingMemberFixer) createMemberFromSymbol(symbol *ast.Symbol, enclosin
 		}
 
 		if len(declarations) == 1 {
-			method := f.createSignatureDeclarationFromSignature(core.FirstOrNil(signatures), ast.KindMethodDeclaration, sourceFile, enclosingDeclaration, f.createBody(body, ambient, quotePreference), modifiers, declarationName, preserveOptional)
+			method := f.createSignatureDeclarationFromSignature(core.FirstOrNil(signatures), ast.KindMethodDeclaration, sourceFile, enclosingDeclaration, f.createBody(body, quotePreference, signatureOnly), modifiers, declarationName, preserveOptional)
 			if method != nil {
 				nodes = append(nodes, method)
 			}
@@ -139,19 +141,19 @@ func (f *missingMemberFixer) createMemberFromSymbol(symbol *ast.Symbol, enclosin
 				continue
 			}
 
-			method := f.createSignatureDeclarationFromSignature(signature, ast.KindMethodDeclaration, sourceFile, enclosingDeclaration, nil, modifiers, declarationName, preserveOptional)
+			method := f.createSignatureDeclarationFromSignature(signature, ast.KindMethodDeclaration, sourceFile, enclosingDeclaration, nil /*body*/, modifiers, declarationName, preserveOptional)
 			if method != nil {
 				nodes = append(nodes, method)
 			}
 		}
 
-		if ambient {
+		if signatureOnly {
 			return nodes
 		}
 
 		if len(declarations) > len(signatures) {
 			signature := f.typeChecker.GetSignatureFromDeclaration(core.LastOrNil(declarations))
-			method := f.createSignatureDeclarationFromSignature(signature, ast.KindMethodDeclaration, sourceFile, enclosingDeclaration, f.createBody(body, ambient, quotePreference), modifiers, declarationName, preserveOptional)
+			method := f.createSignatureDeclarationFromSignature(signature, ast.KindMethodDeclaration, sourceFile, enclosingDeclaration, f.createBody(body, quotePreference, false /*signatureOnly*/), modifiers, declarationName, preserveOptional)
 			if method != nil {
 				nodes = append(nodes, method)
 			}
@@ -325,7 +327,7 @@ func (f *missingMemberFixer) createSignatureDeclarationFromSignatures(signatures
 	maxNonRestArgs := len(maxArgsSignature.Parameters()) - core.IfElse(maxArgsSignature.HasRestParameter(), 1, 0)
 	parameterNames := make([]string, 0, len(maxArgsSignature.Parameters()))
 	for _, symbol := range maxArgsSignature.Parameters() {
-		parameterNames = append(parameterNames, symbol.Name)
+		parameterNames = append(parameterNames, symbol.Name())
 	}
 	parameters := createDummyParameters(f.changeTracker.NodeFactory, maxNonRestArgs, parameterNames, nil /*types*/, minArgumentCount, ast.IsInJSFile(enclosingDeclaration))
 
@@ -352,7 +354,7 @@ func (f *missingMemberFixer) createSignatureDeclarationFromSignatures(signatures
 	return f.changeTracker.NodeFactory.NewMethodDeclaration(
 		modifiers, nil /*asteriskToken*/, methodName, core.IfElse(optional, f.changeTracker.NodeFactory.NewToken(ast.KindQuestionToken), nil),
 		nil /*typeParameters*/, parameters, f.getReturnTypeFromSignatures(signatures, enclosingDeclaration, nodeBuilder, idToSymbol),
-		nil /*fullSignature*/, f.createBody(body, false /*ambient*/, quotePreference),
+		nil /*fullSignature*/, f.createBody(body, quotePreference, false /*signatureOnly*/),
 	)
 }
 
@@ -378,7 +380,11 @@ func (f *missingMemberFixer) importTypeNode(typeNode *ast.TypeNode, idToSymbol m
 	importedTypeNode, symbols := autoimport.TryGetAutoImportableReferenceFromTypeNode(typeNode, idToSymbol)
 	if importedTypeNode != nil {
 		for _, symbol := range symbols {
-			f.importAdder.AddImportFromExportedSymbol(symbol, true /*isValidTypeOnlyUseSite*/)
+			exportSymbol := f.getExportedSymbol(symbol)
+			if exportSymbol == nil {
+				continue
+			}
+			f.importAdder.AddImportFromExportedSymbol(exportSymbol, true /*isValidTypeOnlyUseSite*/)
 		}
 		return importedTypeNode
 	}
@@ -389,9 +395,21 @@ func (f *missingMemberFixer) importTypeNode(typeNode *ast.TypeNode, idToSymbol m
 			continue
 		}
 		seen[symbol] = true
-		f.importAdder.AddImportFromExportedSymbol(symbol, true /*isValidTypeOnlyUseSite*/)
+		exportSymbol := f.getExportedSymbol(symbol)
+		if exportSymbol == nil {
+			continue
+		}
+		f.importAdder.AddImportFromExportedSymbol(exportSymbol, true /*isValidTypeOnlyUseSite*/)
 	}
 	return typeNode
+}
+
+func (f *missingMemberFixer) getExportedSymbol(symbol *ast.Symbol) *ast.Symbol {
+	symbol = f.typeChecker.GetExportSymbolOfSymbol(symbol)
+	if symbol == nil || symbol.Parent() == nil {
+		return nil
+	}
+	return symbol
 }
 
 func (f *missingMemberFixer) createIndexSignatureDeclarationFromType(classDeclaration *ast.Node, implementedType *checker.Type, keyType *checker.Type) *ast.Node {
@@ -404,8 +422,8 @@ func (f *missingMemberFixer) createIndexSignatureDeclarationFromType(classDeclar
 	return builder.IndexInfoToIndexSignatureDeclaration(indexInfo, classDeclaration, nodebuilder.FlagsNone, nodebuilder.InternalFlagsNone, nil)
 }
 
-func (f *missingMemberFixer) createBody(body *ast.FunctionBody, ambient bool, quotePreference lsutil.QuotePreference) *ast.FunctionBody {
-	if ambient {
+func (f *missingMemberFixer) createBody(body *ast.FunctionBody, quotePreference lsutil.QuotePreference, signatureOnly bool) *ast.FunctionBody {
+	if signatureOnly {
 		return nil
 	}
 	body = f.changeTracker.NodeFactory.DeepCloneNode(body)
@@ -470,20 +488,35 @@ func createDummyParameters(factory *ast.NodeFactory, argCount int, names []strin
 	return factory.NewNodeList(parameters)
 }
 
-func createDeclarationName(factory *ast.NodeFactory, typeChecker *checker.Checker, symbol *ast.Symbol, declaration *ast.Node) *ast.PropertyName {
-	if symbol != nil && symbol.CheckFlags&ast.CheckFlagsMapped != 0 {
+func createDeclarationName(factory *ast.NodeFactory, typeChecker *checker.Checker, symbol *ast.Symbol, declaration *ast.Node, quotePreference lsutil.QuotePreference) *ast.PropertyName {
+	if symbol != nil && symbol.CheckFlags()&ast.CheckFlagsMapped != 0 {
 		nameType := typeChecker.GetNameTypeOfSymbol(symbol)
+		if nameType != nil && nameType.Flags()&checker.TypeFlagsNumberLiteral != 0 {
+			// Numeric keys keep numeric syntax; a negative key needs a computed name, as in [-1].
+			name := checker.GetPropertyNameFromType(nameType)
+			if digits, ok := strings.CutPrefix(name, "-"); ok {
+				return factory.NewComputedPropertyName(factory.NewPrefixUnaryExpression(ast.KindMinusToken, factory.NewNumericLiteral(digits, ast.TokenFlagsNone)))
+			}
+			return factory.NewNumericLiteral(name, ast.TokenFlagsNone)
+		}
 		if nameType != nil && checker.IsTypeUsableAsPropertyName(nameType) {
-			return factory.NewIdentifier(checker.GetPropertyNameFromType(nameType))
+			return createPropertyNameFromText(factory, checker.GetPropertyNameFromType(nameType), quotePreference)
 		}
 	}
 	if declaration != nil && declaration.Name() != nil {
 		return declaration.Name().Clone(factory)
 	}
 	if symbol != nil {
-		return factory.NewIdentifier(symbol.Name)
+		return createPropertyNameFromText(factory, symbol.Name(), quotePreference)
 	}
 	return nil
+}
+
+func createPropertyNameFromText(factory *ast.NodeFactory, name string, quotePreference lsutil.QuotePreference) *ast.PropertyName {
+	if !scanner.IsIdentifierText(name, core.LanguageVariantStandard) {
+		return factory.NewStringLiteral(name, core.IfElse(quotePreference == lsutil.QuotePreferenceSingle, ast.TokenFlagsSingleQuote, ast.TokenFlagsNone))
+	}
+	return factory.NewIdentifier(name)
 }
 
 func createPropertyName(factory *ast.NodeFactory, node *ast.Node, quotePreference lsutil.QuotePreference) *ast.PropertyName {

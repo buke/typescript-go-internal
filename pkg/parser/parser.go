@@ -13,7 +13,6 @@ import (
 	"github.com/buke/typescript-go-internal/v7/pkg/diagnostics"
 	"github.com/buke/typescript-go-internal/v7/pkg/scanner"
 	"github.com/buke/typescript-go-internal/v7/pkg/stringutil"
-	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 )
 
 type ParsingContext int
@@ -84,7 +83,6 @@ type Parser struct {
 	hasDeprecatedTag            bool
 	hasParseError               bool
 
-	identifiers                map[string]string
 	identifierCount            int
 	notParenthesizedArrow      collections.Set[int]
 	nodeSliceArena             core.Arena[*ast.Node]
@@ -96,11 +94,13 @@ type Parser struct {
 	jsdocTagCommentsSpace      []string
 	jsdocTagCommentsPartsSpace []*ast.Node
 	reparseList                []*ast.Node
-	commonJSModuleIndicator    *ast.Node
 
 	currentParent        *ast.Node
 	setParentFromContext ast.Visitor
 	reparsedClones       []*ast.Node
+
+	commonJSModuleIndicator   *ast.Node
+	jsdocHasCommonJSConstruct bool
 }
 
 func newParser() *Parser {
@@ -184,7 +184,7 @@ func (p *Parser) parseJSONText() *ast.SourceFile {
 				}
 			case ast.KindNumericLiteral, ast.KindStringLiteral:
 				if p.lookAhead(func(p *Parser) bool { return p.nextToken() != ast.KindColonToken }) {
-					expression = p.parseLiteralExpression(false /*intern*/)
+					expression = p.parseLiteralExpression()
 					break
 				}
 				fallthrough
@@ -227,7 +227,10 @@ func (p *Parser) parseJSONText() *ast.SourceFile {
 }
 
 func getErrorSpanForNode(sourceText string, node *ast.Node) core.TextRange {
-	pos := scanner.SkipTrivia(sourceText, node.Pos())
+	pos := node.Pos()
+	if !ast.NodeIsMissing(node) {
+		pos = scanner.SkipTrivia(sourceText, pos)
+	}
 	return core.NewTextRange(pos, node.End())
 }
 
@@ -283,13 +286,13 @@ func ParseIsolatedEntityName(text string) *ast.EntityName {
 	defer putParser(p)
 	p.initializeState(ast.SourceFileParseOptions{}, text, core.ScriptKindJS)
 	p.nextToken()
-	entityName := p.parseEntityName(true, nil)
+	entityName := p.parseEntityName(true, false, nil)
 	return core.IfElse(p.token == ast.KindEndOfFile && len(p.diagnostics) == 0, entityName, nil)
 }
 
 func (p *Parser) initializeState(opts ast.SourceFileParseOptions, sourceText string, scriptKind core.ScriptKind) {
 	if scriptKind == core.ScriptKindUnknown {
-		panic("ScriptKind must be specified when parsing source file: " + opts.FileName)
+		panic("ScriptKind must be specified when parsing source file: " + opts.FileName.AsString())
 	}
 
 	if p.scanner == nil {
@@ -346,6 +349,8 @@ type ParserState struct {
 	reparsedClonesLen           int
 	statementHasAwaitIdentifier bool
 	hasParseError               bool
+	commonJSModuleIndicator     *ast.Node
+	jsdocHasCommonJSConstruct   bool
 }
 
 func (p *Parser) mark() ParserState {
@@ -358,6 +363,8 @@ func (p *Parser) mark() ParserState {
 		reparsedClonesLen:           len(p.reparsedClones),
 		statementHasAwaitIdentifier: p.statementHasAwaitIdentifier,
 		hasParseError:               p.hasParseError,
+		commonJSModuleIndicator:     p.commonJSModuleIndicator,
+		jsdocHasCommonJSConstruct:   p.jsdocHasCommonJSConstruct,
 	}
 }
 
@@ -371,6 +378,8 @@ func (p *Parser) rewind(state ParserState) {
 	p.reparsedClones = p.reparsedClones[0:state.reparsedClonesLen]
 	p.statementHasAwaitIdentifier = state.statementHasAwaitIdentifier
 	p.hasParseError = state.hasParseError
+	p.commonJSModuleIndicator = state.commonJSModuleIndicator
+	p.jsdocHasCommonJSConstruct = state.jsdocHasCommonJSConstruct
 }
 
 func (p *Parser) lookAhead(callback func(p *Parser) bool) bool {
@@ -428,7 +437,7 @@ func (p *Parser) jsdocScannerInfo() jsdocScannerInfo {
 }
 
 func (p *Parser) parseSourceFileWorker() *ast.SourceFile {
-	isDeclarationFile := tspath.IsDeclarationFileName(p.opts.FileName)
+	isDeclarationFile := p.opts.FileName.IsDeclarationFile()
 	if isDeclarationFile {
 		p.contextFlags |= ast.NodeFlagsAmbient
 	}
@@ -451,6 +460,10 @@ func (p *Parser) parseSourceFileWorker() *ast.SourceFile {
 	if !result.IsDeclarationFile && result.ExternalModuleIndicator != nil && len(p.possibleAwaitSpans) > 0 {
 		reparse := p.finishNode(p.reparseTopLevelAwait(result), pos)
 		if node != reparse {
+			// Reparsing can change which CommonJS constructs exist, so recompute from the final tree.
+			if p.contextFlags&ast.NodeFlagsJavaScriptFile != 0 {
+				p.commonJSModuleIndicator = findCommonJSModuleIndicator(reparse)
+			}
 			result = reparse.AsSourceFile()
 			p.finishSourceFile(result, isDeclarationFile)
 		}
@@ -468,12 +481,10 @@ func (p *Parser) finishSourceFile(result *ast.SourceFile, isDeclarationFile bool
 	p.processPragmasIntoFields(result)
 	result.SetDiagnostics(attachFileToDiagnostics(p.diagnostics, result))
 	result.SetJSDocDiagnostics(attachFileToDiagnostics(p.jsdocDiagnostics, result))
-	result.CommonJSModuleIndicator = p.commonJSModuleIndicator
 	result.IsDeclarationFile = isDeclarationFile
 	result.LanguageVariant = p.languageVariant
 	result.ScriptKind = p.scriptKind
 	result.Flags |= p.sourceFlags
-	result.Identifiers = p.identifiers
 	result.NodeCount = p.factory.NodeCount()
 	result.TextCount = p.factory.TextCount()
 	result.IdentifierCount = p.identifierCount
@@ -485,6 +496,53 @@ func (p *Parser) finishSourceFile(result *ast.SourceFile, isDeclarationFile bool
 	slices.SortFunc(p.reparsedClones, ast.CompareNodePositions)
 	result.ReparsedClones = slices.Clone(p.reparsedClones)
 	ast.SetExternalModuleIndicator(result, p.opts.ExternalModuleIndicatorOptions)
+	// CommonJS constructs only make a file a module when it has no ES module syntax.
+	if result.ExternalModuleIndicator == nil || result.ExternalModuleIndicator == result.AsNode() {
+		if p.commonJSModuleIndicator == nil && p.jsdocHasCommonJSConstruct {
+			// Only reparsed JSDoc clones that survive into the tree are bound.
+			p.commonJSModuleIndicator = findCommonJSModuleIndicator(result.AsNode())
+		}
+		result.CommonJSModuleIndicator = p.commonJSModuleIndicator
+	} else {
+		result.CommonJSModuleIndicator = nil
+	}
+}
+
+// checkCommonJSModuleIndicator records the first CommonJS construct in a JavaScript file
+// (a require call, or an assignment or Object.defineProperty on exports or module.exports).
+// The binder binds the same constructs as CommonJS exports. Nodes parsed within JSDoc are
+// only bound if reparsed, so for those we just note that the final tree needs checking.
+func (p *Parser) checkCommonJSModuleIndicator(node *ast.Node) *ast.Node {
+	if p.commonJSModuleIndicator == nil && node.Flags&ast.NodeFlagsJavaScriptFile != 0 && isCommonJSModuleIndicator(node) {
+		if node.Flags&ast.NodeFlagsJSDoc == 0 {
+			p.commonJSModuleIndicator = node
+		} else {
+			p.jsdocHasCommonJSConstruct = true
+		}
+	}
+	return node
+}
+
+func findCommonJSModuleIndicator(node *ast.Node) *ast.Node {
+	var found *ast.Node
+	var visit func(*ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if isCommonJSModuleIndicator(n) {
+			found = n
+			return true
+		}
+		return n.ForEachChild(visit)
+	}
+	visit(node)
+	return found
+}
+
+func isCommonJSModuleIndicator(node *ast.Node) bool {
+	switch ast.GetAssignmentDeclarationKind(node) {
+	case ast.JSDeclarationKindModuleExports, ast.JSDeclarationKindExportsProperty, ast.JSDeclarationKindObjectDefinePropertyExports:
+		return true
+	}
+	return ast.IsRequireCall(node, false /*requireStringLiteralLikeArgument*/)
 }
 
 func (p *Parser) createJSDocCache() map[*ast.Node][]*ast.Node {
@@ -1304,13 +1362,13 @@ func (p *Parser) parseForOrForInOrForOfStatement() *ast.Node {
 			p.token == ast.KindAwaitKeyword && p.lookAhead((*Parser).nextIsUsingKeywordThenBindingIdentifierOrStartOfObjectDestructuringOnSameLine) {
 			initializer = p.parseVariableDeclarationList(true /*inForStatementInitializer*/)
 		} else {
-			initializer = doInContext(p, ast.NodeFlagsDisallowInContext, true, (*Parser).parseExpression)
+			initializer = p.doInContext(ast.NodeFlagsDisallowInContext, true, (*Parser).parseExpression)
 		}
 	}
 	var result *ast.Statement
 	switch {
 	case awaitToken != nil && p.parseExpected(ast.KindOfKeyword) || awaitToken == nil && p.parseOptional(ast.KindOfKeyword):
-		expression := doInContext(p, ast.NodeFlagsDisallowInContext, false, (*Parser).parseAssignmentExpressionOrHigher)
+		expression := p.doInContext(ast.NodeFlagsDisallowInContext, false, (*Parser).parseAssignmentExpressionOrHigher)
 		p.parseExpected(ast.KindCloseParenToken)
 		result = p.factory.NewForInOrOfStatement(ast.KindForOfStatement, awaitToken, initializer, expression, p.parseStatement())
 	case p.parseOptional(ast.KindInKeyword):
@@ -1387,7 +1445,7 @@ func (p *Parser) parseWithStatement() *ast.Node {
 	openParenParsed := p.parseExpected(ast.KindOpenParenToken)
 	expression := p.parseExpressionAllowIn()
 	p.parseExpectedMatchingBrackets(ast.KindOpenParenToken, ast.KindCloseParenToken, openParenParsed, openParenPosition)
-	statement := doInContext(p, ast.NodeFlagsInWithStatement, true, (*Parser).parseStatement)
+	statement := p.doInContext(ast.NodeFlagsInWithStatement, true, (*Parser).parseStatement)
 	result := p.finishNode(p.factory.NewWithStatement(expression, statement), pos)
 	p.withJSDoc(result, jsdoc)
 	return result
@@ -1400,7 +1458,7 @@ func (p *Parser) parseCaseClause() *ast.Node {
 	expression := p.parseExpressionAllowIn()
 	p.parseExpected(ast.KindColonToken)
 	statements := p.parseList(PCSwitchClauseStatements, (*Parser).parseStatement)
-	result := p.finishNode(p.factory.NewCaseOrDefaultClause(ast.KindCaseClause, expression, statements), pos)
+	result := p.finishNode(p.factory.NewCaseClause(expression, statements), pos)
 	p.withJSDoc(result, jsdoc)
 	return result
 }
@@ -1411,7 +1469,7 @@ func (p *Parser) parseDefaultClause() *ast.Node {
 	p.parseExpected(ast.KindDefaultKeyword)
 	p.parseExpected(ast.KindColonToken)
 	statements := p.parseList(PCSwitchClauseStatements, (*Parser).parseStatement)
-	result := p.finishNode(p.factory.NewCaseOrDefaultClause(ast.KindDefaultClause, nil /*expression*/, statements), pos)
+	result := p.finishNode(p.factory.NewDefaultClause(statements), pos)
 	p.withJSDoc(result, jsdoc)
 	return result
 }
@@ -1752,10 +1810,13 @@ func (p *Parser) parseClassDeclarationOrExpression(pos int, jsdoc jsdocScannerIn
 	// We don't parse the name here in await context, instead we will report a grammar error in the checker.
 	name := p.parseNameOfClassDeclarationOrExpression()
 	typeParameters := p.parseTypeParameters()
-	if modifiers != nil && core.Some(modifiers.Nodes, isExportModifier) {
+	if modifiers != nil &&
+		p.parsingContexts&(1<<PCSourceElements) != 0 &&
+		p.parsingContexts&((1<<PCBlockStatements)|(1<<PCSwitchClauseStatements)) == 0 &&
+		core.Some(modifiers.Nodes, isExportModifier) {
 		p.setContextFlags(ast.NodeFlagsAwaitContext, true /*value*/)
 	}
-	heritageClauses := p.parseHeritageClauses()
+	heritageClauses := p.parseHeritageClauses(false /*isInterface*/)
 	var members *ast.NodeList
 	if p.parseExpected(ast.KindOpenBraceToken) {
 		// ClassTail[Yield,Await] : (Modified) See 14.5
@@ -1819,21 +1880,64 @@ func isAsyncModifier(modifier *ast.Node) bool {
 	return modifier.Kind == ast.KindAsyncKeyword
 }
 
-func (p *Parser) parseHeritageClauses() *ast.NodeList {
+func (p *Parser) parseHeritageClauses(isInterface bool) *ast.NodeList {
 	// ClassTail[Yield,Await] : (Modified) See 14.5
 	//      ClassHeritage[?Yield,?Await]opt { ClassBody[?Yield,?Await]opt }
 	if p.isHeritageClause() {
-		return p.parseList(PCHeritageClauses, (*Parser).parseHeritageClause)
+		return p.parseList(PCHeritageClauses, func(p *Parser) *ast.Node {
+			return p.parseHeritageClause(isInterface)
+		})
 	}
 	return nil
 }
 
-func (p *Parser) parseHeritageClause() *ast.Node {
+func (p *Parser) parseHeritageClause(isInterface bool) *ast.Node {
 	pos := p.nodePos()
 	kind := p.token
 	p.nextToken()
-	types := p.parseDelimitedList(PCHeritageClauseElement, (*Parser).parseExpressionWithTypeArguments)
+	parseElement := (*Parser).parseExpressionWithTypeArguments
+	if isTypeHeritageClause(isInterface, kind) {
+		parseElement = (*Parser).parseTypeHeritageClauseElement
+	}
+	types := p.parseDelimitedList(PCHeritageClauseElement, parseElement)
 	return p.checkJSSyntax(p.finishNode(p.factory.NewHeritageClause(kind, types), pos))
+}
+
+func isTypeHeritageClause(isInterface bool, token ast.Kind) bool {
+	return isInterface && token == ast.KindExtendsKeyword ||
+		!isInterface && token == ast.KindImplementsKeyword
+}
+
+func (p *Parser) parseTypeHeritageClauseElement() *ast.HeritageClauseElement {
+	pos := p.nodePos()
+	expressionWithTypeArguments := p.parseExpressionWithTypeArguments().AsExpressionWithTypeArguments()
+	if !isValidHeritageTypeReferenceExpression(expressionWithTypeArguments.Expression) {
+		return expressionWithTypeArguments.AsNode()
+	}
+	typeName := p.convertEntityNameExpressionToEntityName(expressionWithTypeArguments.Expression)
+	return p.finishNode(p.factory.NewTypeReferenceNode(typeName, expressionWithTypeArguments.TypeArguments), pos)
+}
+
+func isValidHeritageTypeReferenceExpression(node *ast.Node) bool {
+	if ast.IsIdentifier(node) {
+		return ast.NodeIsPresent(node)
+	}
+	return ast.IsPropertyAccessExpression(node) &&
+		!ast.IsOptionalChain(node) &&
+		ast.NodeIsPresent(node.Name()) &&
+		isValidHeritageTypeReferenceExpression(node.Expression())
+}
+
+func (p *Parser) convertEntityNameExpressionToEntityName(node *ast.Node) *ast.Node {
+	if ast.IsIdentifier(node) {
+		return node
+	}
+	propertyAccess := node.AsPropertyAccessExpression()
+	result := p.factory.NewQualifiedName(
+		p.convertEntityNameExpressionToEntityName(propertyAccess.Expression),
+		propertyAccess.Name(),
+	)
+	return p.finishNodeWithEnd(result, node.Pos(), node.End())
 }
 
 func (p *Parser) parseExpressionWithTypeArguments() *ast.Node {
@@ -1973,7 +2077,7 @@ func (p *Parser) parsePropertyDeclaration(pos int, jsdoc jsdocScannerInfo, modif
 		postfixToken = p.parseOptionalToken(ast.KindExclamationToken)
 	}
 	typeNode := p.parseTypeAnnotation()
-	initializer := doInContext(p, ast.NodeFlagsYieldContext|ast.NodeFlagsAwaitContext|ast.NodeFlagsDisallowInContext, false, (*Parser).parseInitializer)
+	initializer := p.doInContext(ast.NodeFlagsYieldContext|ast.NodeFlagsAwaitContext|ast.NodeFlagsDisallowInContext, false, (*Parser).parseInitializer)
 	p.parseSemicolonAfterPropertyName(name, typeNode, initializer)
 	result := p.finishNode(p.factory.NewPropertyDeclaration(modifiers, name, postfixToken, typeNode, initializer), pos)
 	p.withJSDoc(result, jsdoc)
@@ -2086,7 +2190,7 @@ func (p *Parser) parseInterfaceDeclaration(pos int, jsdoc jsdocScannerInfo, modi
 	p.parseExpected(ast.KindInterfaceKeyword)
 	name := p.parseIdentifier()
 	typeParameters := p.parseTypeParameters()
-	heritageClauses := p.parseHeritageClauses()
+	heritageClauses := p.parseHeritageClauses(true /*isInterface*/)
 	members := p.parseObjectTypeMembers()
 	result := p.finishNode(p.factory.NewInterfaceDeclaration(modifiers, name, typeParameters, heritageClauses, members), pos)
 	p.withJSDoc(result, jsdoc)
@@ -2127,7 +2231,7 @@ func (p *Parser) parseEnumMember() *ast.Node {
 	pos := p.nodePos()
 	jsdoc := p.jsdocScannerInfo()
 	name := p.parsePropertyName()
-	initializer := doInContext(p, ast.NodeFlagsDisallowInContext, false, (*Parser).parseInitializer)
+	initializer := p.doInContext(ast.NodeFlagsDisallowInContext, false, (*Parser).parseInitializer)
 	result := p.finishNode(p.factory.NewEnumMember(name, initializer), pos)
 	p.withJSDoc(result, jsdoc)
 	return result
@@ -2180,7 +2284,11 @@ func (p *Parser) parseAmbientExternalModuleDeclaration(pos int, jsdoc jsdocScann
 		keyword = ast.KindGlobalKeyword
 	} else {
 		// parse string literal
-		name = p.parseLiteralExpression(true /*intern*/)
+		name = p.parseLiteralExpression()
+	}
+	var attributes *ast.TypeLiteralNodeNode
+	if keyword == ast.KindModuleKeyword && p.parseOptional(ast.KindWithKeyword) {
+		attributes = p.parseTypeLiteral()
 	}
 	var body *ast.Node
 	if p.token == ast.KindOpenBraceToken {
@@ -2188,7 +2296,7 @@ func (p *Parser) parseAmbientExternalModuleDeclaration(pos int, jsdoc jsdocScann
 	} else {
 		p.parseSemicolon()
 	}
-	result := p.finishNode(p.factory.NewModuleDeclaration(modifiers, keyword, name, body), pos)
+	result := p.finishNode(p.factory.NewModuleDeclaration(modifiers, keyword, name, attributes, body), pos)
 	p.withJSDoc(result, jsdoc)
 	p.statementHasAwaitIdentifier = saveHasAwaitIdentifier
 	return result
@@ -2224,7 +2332,7 @@ func (p *Parser) parseModuleOrNamespaceDeclaration(pos int, jsdoc jsdocScannerIn
 	} else {
 		body = p.parseModuleBlock()
 	}
-	result := p.finishNode(p.factory.NewModuleDeclaration(modifiers, keyword, name, body), pos)
+	result := p.finishNode(p.factory.NewModuleDeclaration(modifiers, keyword, name, nil, body), pos)
 	p.withJSDoc(result, jsdoc)
 	p.checkJSSyntax(result)
 	p.statementHasAwaitIdentifier = saveHasAwaitIdentifier
@@ -2236,6 +2344,7 @@ func (p *Parser) parseImportDeclarationOrImportEqualsDeclaration(pos int, jsdoc 
 	afterImportPos := p.nodePos()
 	// We don't parse the identifier here in await context, instead we will report a grammar error in the checker.
 	saveHasAwaitIdentifier := p.statementHasAwaitIdentifier
+	phaseModifierCandidate := p.currentImportPhaseModifier()
 	var identifier *ast.Node
 	if p.isIdentifier() {
 		identifier = p.parseIdentifier()
@@ -2249,22 +2358,14 @@ func (p *Parser) parseImportDeclarationOrImportEqualsDeclaration(pos int, jsdoc 
 		if p.isIdentifier() {
 			identifier = p.parseIdentifier()
 		}
-	} else if identifier != nil && identifier.Text() == "defer" {
-		var shouldParseAsDeferModifier bool
-		if p.token == ast.KindFromKeyword {
-			shouldParseAsDeferModifier = !p.lookAhead((*Parser).nextTokenIsTokenStringLiteral)
-		} else {
-			shouldParseAsDeferModifier = p.token != ast.KindCommaToken && p.token != ast.KindEqualsToken
-		}
-		if shouldParseAsDeferModifier {
-			phaseModifier = ast.KindDeferKeyword
-			identifier = nil
-			if p.isIdentifier() {
-				identifier = p.parseIdentifier()
-			}
+	} else if identifier != nil && phaseModifierCandidate != ast.KindUnknown && p.shouldParseImportPhaseModifier() {
+		phaseModifier = phaseModifierCandidate
+		identifier = nil
+		if p.isIdentifier() {
+			identifier = p.parseIdentifier()
 		}
 	}
-	if identifier != nil && !p.tokenAfterImportedIdentifierDefinitelyProducesImportDeclaration() && phaseModifier != ast.KindDeferKeyword {
+	if identifier != nil && p.tokenAfterImportedIdentifierAllowsImportEqualsDeclaration() && phaseModifier != ast.KindDeferKeyword && phaseModifier != ast.KindSourceKeyword {
 		importEquals := p.checkJSSyntax(p.parseImportEqualsDeclaration(pos, jsdoc, modifiers, identifier, phaseModifier == ast.KindTypeKeyword))
 		p.statementHasAwaitIdentifier = saveHasAwaitIdentifier // Import= declaration is always parsed in an Await context, no need to reparse
 		return importEquals
@@ -2285,14 +2386,40 @@ func (p *Parser) nextTokenIsFromKeywordOrEqualsToken() bool {
 	return p.token == ast.KindFromKeyword || p.token == ast.KindEqualsToken
 }
 
+func (p *Parser) shouldParseImportPhaseModifier() bool {
+	switch p.token {
+	case ast.KindCommaToken, ast.KindEqualsToken:
+		return false
+	case ast.KindFromKeyword:
+		if p.lookAhead((*Parser).nextTokenIsTokenStringLiteral) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Parser) currentImportPhaseModifier() ast.Kind {
+	switch p.scanner.TokenText() {
+	case "defer":
+		return ast.KindDeferKeyword
+	case "source":
+		return ast.KindSourceKeyword
+	default:
+		return ast.KindUnknown
+	}
+}
+
 func (p *Parser) tokenAfterImportDefinitelyProducesImportDeclaration() bool {
 	return p.token == ast.KindAsteriskToken || p.token == ast.KindOpenBraceToken
 }
 
-func (p *Parser) tokenAfterImportedIdentifierDefinitelyProducesImportDeclaration() bool {
-	// In `import id ___`, the current token decides whether to produce
-	// an ImportDeclaration or ImportEqualsDeclaration.
-	return p.token == ast.KindCommaToken || p.token == ast.KindFromKeyword
+func (p *Parser) tokenAfterImportedIdentifierAllowsImportEqualsDeclaration() bool {
+	switch p.token {
+	case ast.KindCommaToken, ast.KindFromKeyword:
+		return false
+	default:
+		return true
+	}
 }
 
 func (p *Parser) parseImportEqualsDeclaration(pos int, jsdoc jsdocScannerInfo, modifiers *ast.ModifierList, identifier *ast.Node, isTypeOnly bool) *ast.Node {
@@ -2308,7 +2435,7 @@ func (p *Parser) parseModuleReference() *ast.Node {
 	if p.token == ast.KindRequireKeyword && p.lookAhead((*Parser).nextTokenIsOpenParen) {
 		return p.parseExternalModuleReference()
 	}
-	return p.parseEntityName(false /*allowReservedWords*/, nil /*diagnosticMessage*/)
+	return p.parseEntityName(false /*allowReservedWords*/, false /*allowPrivateName*/, nil /*diagnosticMessage*/)
 }
 
 func (p *Parser) parseExternalModuleReference() *ast.Node {
@@ -2325,8 +2452,7 @@ func (p *Parser) parseExternalModuleReference() *ast.Node {
 
 func (p *Parser) parseModuleSpecifier() *ast.Expression {
 	if p.token == ast.KindStringLiteral {
-		result := p.parseLiteralExpression(true /*intern*/)
-		return result
+		return p.parseLiteralExpression()
 	}
 	// We allow arbitrary expressions here, even though the grammar only allows string
 	// literals.  We check to ensure that it is only a string literal later in the grammar
@@ -2342,6 +2468,9 @@ func (p *Parser) tryParseImportClause(identifier *ast.Node, pos int, phaseModifi
 		importClause := p.parseImportClause(identifier, pos, phaseModifier, skipJSDocLeadingAsterisks)
 		p.parseExpected(ast.KindFromKeyword)
 		return importClause
+	}
+	if phaseModifier == ast.KindDeferKeyword || phaseModifier == ast.KindSourceKeyword {
+		return p.finishNode(p.factory.NewImportClause(phaseModifier, nil /*name*/, nil /*namedBindings*/), pos)
 	}
 	return nil
 }
@@ -2490,7 +2619,7 @@ func (p *Parser) parseModuleExportName(disallowKeywords bool) (node *ast.Node, n
 	nameOk = true
 
 	if p.token == ast.KindStringLiteral {
-		return p.parseLiteralExpression(false /*intern*/), nameOk
+		return p.parseLiteralExpression(), nameOk
 	}
 	if disallowKeywords && ast.IsKeyword(p.token) && !p.isIdentifier() {
 		nameOk = false
@@ -2619,11 +2748,11 @@ func (p *Parser) parseType() *ast.TypeNode {
 		typeNode = p.parseUnionTypeOrHigher()
 		if !p.inDisallowConditionalTypesContext() && !p.hasPrecedingLineBreak() && p.parseOptional(ast.KindExtendsKeyword) {
 			// The type following 'extends' is not permitted to be another conditional type
-			extendsType := doInContext(p, ast.NodeFlagsDisallowConditionalTypesContext, true, (*Parser).parseType)
+			extendsType := p.doInContext(ast.NodeFlagsDisallowConditionalTypesContext, true, (*Parser).parseType)
 			p.parseExpected(ast.KindQuestionToken)
-			trueType := doInContext(p, ast.NodeFlagsDisallowConditionalTypesContext, false, (*Parser).parseType)
+			trueType := p.doInContext(ast.NodeFlagsDisallowConditionalTypesContext, false, (*Parser).parseType)
 			p.parseExpected(ast.KindColonToken)
-			falseType := doInContext(p, ast.NodeFlagsDisallowConditionalTypesContext, false, (*Parser).parseType)
+			falseType := p.doInContext(ast.NodeFlagsDisallowConditionalTypesContext, false, (*Parser).parseType)
 			conditionalType := p.factory.NewConditionalTypeNode(typeNode, extendsType, trueType, falseType)
 			p.finishNode(conditionalType, pos)
 			typeNode = conditionalType
@@ -2674,7 +2803,20 @@ func (p *Parser) createUnionOrIntersectionTypeNode(operator ast.Kind, types *ast
 	}
 }
 
+func isContextualTypePrefixKeyword(token ast.Kind) bool {
+	switch token {
+	case ast.KindKeyOfKeyword, ast.KindUniqueKeyword, ast.KindReadonlyKeyword, ast.KindInferKeyword:
+		return true
+	}
+	return false
+}
+
 func (p *Parser) parseTypeOperatorOrHigher() *ast.TypeNode {
+	// A dot after a contextual type prefix starts a qualified name.
+	if isContextualTypePrefixKeyword(p.token) && p.lookAhead((*Parser).nextTokenIsDot) {
+		return p.doInContext(ast.NodeFlagsDisallowConditionalTypesContext, false, (*Parser).parsePostfixTypeOrHigher)
+	}
+
 	operator := p.token
 	switch operator {
 	case ast.KindKeyOfKeyword, ast.KindUniqueKeyword, ast.KindReadonlyKeyword:
@@ -2682,7 +2824,7 @@ func (p *Parser) parseTypeOperatorOrHigher() *ast.TypeNode {
 	case ast.KindInferKeyword:
 		return p.parseInferType()
 	}
-	return doInContext(p, ast.NodeFlagsDisallowConditionalTypesContext, false, (*Parser).parsePostfixTypeOrHigher)
+	return p.doInContext(ast.NodeFlagsDisallowConditionalTypesContext, false, (*Parser).parsePostfixTypeOrHigher)
 }
 
 func (p *Parser) parseTypeOperator(operator ast.Kind) *ast.Node {
@@ -2707,7 +2849,7 @@ func (p *Parser) parseTypeParameterOfInferType() *ast.Node {
 func (p *Parser) tryParseConstraintOfInferType() *ast.Node {
 	state := p.mark()
 	if p.parseOptional(ast.KindExtendsKeyword) {
-		constraint := doInContext(p, ast.NodeFlagsDisallowConditionalTypesContext, true, (*Parser).parseType)
+		constraint := p.doInContext(ast.NodeFlagsDisallowConditionalTypesContext, true, (*Parser).parseType)
 		if p.inDisallowConditionalTypesContext() || p.token != ast.KindQuestionToken {
 			return constraint
 		}
@@ -2886,7 +3028,7 @@ func (p *Parser) parseLiteralTypeNode(negative bool) *ast.Node {
 	if p.token == ast.KindTrueKeyword || p.token == ast.KindFalseKeyword || p.token == ast.KindNullKeyword {
 		expression = p.parseKeywordExpression()
 	} else {
-		expression = p.parseLiteralExpression(false /*intern*/)
+		expression = p.parseLiteralExpression()
 	}
 	if negative {
 		expression = p.finishNode(p.factory.NewPrefixUnaryExpression(ast.KindMinusToken, expression), pos)
@@ -2900,10 +3042,10 @@ func (p *Parser) parseTypeReference() *ast.Node {
 }
 
 func (p *Parser) parseEntityNameOfTypeReference() *ast.Node {
-	return p.parseEntityName(true /*allowReservedWords*/, diagnostics.Type_expected)
+	return p.parseEntityName(true /*allowReservedWords*/, false /*allowPrivateName*/, diagnostics.Type_expected)
 }
 
-func (p *Parser) parseEntityName(allowReservedWords bool, diagnosticMessage *diagnostics.Message) *ast.Node {
+func (p *Parser) parseEntityName(allowReservedWords bool, allowPrivateName bool, diagnosticMessage *diagnostics.Message) *ast.Node {
 	pos := p.nodePos()
 	var entity *ast.Node
 	if allowReservedWords {
@@ -2917,7 +3059,7 @@ func (p *Parser) parseEntityName(allowReservedWords bool, diagnosticMessage *dia
 			// `typeArguments` to report it as a grammar error in the checker.
 			break
 		}
-		entity = p.finishNode(p.factory.NewQualifiedName(entity, p.parseRightSideOfDot(allowReservedWords, false /*allowPrivateIdentifiers*/, true /*allowUnicodeEscapeSequenceInIdentifierName*/)), pos)
+		entity = p.finishNode(p.factory.NewQualifiedName(entity, p.parseRightSideOfDot(allowReservedWords, allowPrivateName, true /*allowUnicodeEscapeSequenceInIdentifierName*/)), pos)
 	}
 	return entity
 }
@@ -2979,14 +3121,18 @@ func (p *Parser) newIdentifier(text string) *ast.Node {
 }
 
 func (p *Parser) createMissingIdentifier() *ast.Node {
-	return p.finishNode(p.newIdentifier(""), p.nodePos())
+	return p.createMissingIdentifierAt(p.nodePos())
+}
+
+func (p *Parser) createMissingIdentifierAt(pos int) *ast.Node {
+	return p.finishNodeWithEnd(p.newIdentifier(""), pos, pos)
 }
 
 func (p *Parser) parsePrivateIdentifier() *ast.Node {
 	pos := p.nodePos()
 	text := p.scanner.TokenValue()
 	p.nextToken()
-	return p.finishNode(p.factory.NewPrivateIdentifier(p.internIdentifier(text)), pos)
+	return p.finishNode(p.factory.NewPrivateIdentifier(text), pos)
 }
 
 func (p *Parser) reScanLessThanToken() ast.Kind {
@@ -3076,7 +3222,7 @@ func (p *Parser) parseImportAttribute() *ast.Node {
 	if tokenIsIdentifierOrKeyword(p.token) {
 		name = p.parseIdentifierName()
 	} else if p.token == ast.KindStringLiteral {
-		name = p.parseLiteralExpression(false /*intern*/)
+		name = p.parseLiteralExpression()
 	}
 	if name != nil {
 		p.parseExpected(ast.KindColonToken)
@@ -3116,7 +3262,7 @@ func (p *Parser) parseImportAttributes(token ast.Kind, skipKeyword bool) *ast.No
 func (p *Parser) parseTypeQuery() *ast.Node {
 	pos := p.nodePos()
 	p.parseExpected(ast.KindTypeOfKeyword)
-	entityName := p.parseEntityName(true /*allowReservedWords*/, nil)
+	entityName := p.parseEntityName(true /*allowReservedWords*/, true /*allowPrivateName*/, nil)
 	// Make sure we perform ASI to prevent parsing the next line's type arguments as part of an instantiation expression
 	var typeArguments *ast.NodeList
 	if !p.hasPrecedingLineBreak() {
@@ -3385,7 +3531,7 @@ func (p *Parser) parseNameOfParameter(modifiers *ast.ModifierList) *ast.Node {
 
 func (p *Parser) parseReturnType(returnToken ast.Kind, isType bool) *ast.TypeNode {
 	if p.shouldParseReturnType(returnToken, isType) {
-		return doInContext(p, ast.NodeFlagsDisallowConditionalTypesContext, false, (*Parser).parseTypeOrTypePredicate)
+		return p.doInContext(ast.NodeFlagsDisallowConditionalTypesContext, false, (*Parser).parseTypeOrTypePredicate)
 	}
 	return nil
 }
@@ -3458,8 +3604,7 @@ func (p *Parser) parsePropertyName() *ast.Node {
 
 func (p *Parser) parsePropertyNameWorker(allowComputedPropertyNames bool) *ast.Node {
 	if p.token == ast.KindStringLiteral || p.token == ast.KindNumericLiteral || p.token == ast.KindBigIntLiteral {
-		literal := p.parseLiteralExpression(true /*intern*/)
-		return literal
+		return p.parseLiteralExpression()
 	}
 	if allowComputedPropertyNames && p.token == ast.KindOpenBracketToken {
 		return p.parseComputedPropertyName()
@@ -3905,7 +4050,7 @@ func (p *Parser) parseModifiersEx(allowDecorators bool, permitConstAsModifier bo
 func (p *Parser) parseDecorator() *ast.Node {
 	pos := p.nodePos()
 	p.parseExpected(ast.KindAtToken)
-	expression := doInContext(p, ast.NodeFlagsDecoratorContext, true, (*Parser).parseDecoratorExpression)
+	expression := p.doInContext(ast.NodeFlagsDecoratorContext, true, (*Parser).parseDecoratorExpression)
 	return p.finishNode(p.factory.NewDecorator(expression), pos)
 }
 
@@ -4077,7 +4222,7 @@ func (p *Parser) parseExpression() *ast.Expression {
 }
 
 func (p *Parser) parseExpressionAllowIn() *ast.Expression {
-	return doInContext(p, ast.NodeFlagsDisallowInContext, false, (*Parser).parseExpression)
+	return p.doInContext(ast.NodeFlagsDisallowInContext, false, (*Parser).parseExpression)
 }
 
 func (p *Parser) parseAssignmentExpressionOrHigher() *ast.Expression {
@@ -4535,10 +4680,11 @@ func (p *Parser) nextIsUnParenthesizedAsyncArrowFunction() bool {
 			return false
 		}
 		// Check for un-parenthesized AsyncArrowFunction
-		expr := p.parseBinaryExpressionOrHigher(ast.OperatorPrecedenceLowest)
-		if !p.hasPrecedingLineBreak() && expr.Kind == ast.KindIdentifier && p.token == ast.KindEqualsGreaterThanToken {
-			return true
+		if !p.isIdentifier() {
+			return false
 		}
+		p.nextTokenWithoutCheck()
+		return !p.hasPrecedingLineBreak() && p.token == ast.KindEqualsGreaterThanToken
 	}
 	return false
 }
@@ -4582,6 +4728,15 @@ func (p *Parser) parseBinaryExpressionOrHigher(precedence ast.OperatorPrecedence
 	return p.parseBinaryExpressionRest(precedence, leftOperand, pos)
 }
 
+// shouldConsumeBinaryOperator reports whether an operator binds before the operator represented by currentPrecedence.
+// At equal precedence, only the right-associative exponentiation operator binds first.
+func shouldConsumeBinaryOperator(operator ast.Kind, operatorPrecedence ast.OperatorPrecedence, currentPrecedence ast.OperatorPrecedence) bool {
+	if operatorPrecedence > currentPrecedence {
+		return true
+	}
+	return operatorPrecedence == currentPrecedence && operator == ast.KindAsteriskAsteriskToken
+}
+
 func (p *Parser) parseBinaryExpressionRest(precedence ast.OperatorPrecedence, leftOperand *ast.Expression, pos int) *ast.Expression {
 	lastOperand := leftOperand
 	for {
@@ -4610,13 +4765,10 @@ func (p *Parser) parseBinaryExpressionRest(precedence ast.OperatorPrecedence, le
 		//            ^^token; leftOperand = b. Return b ** c to the caller as a rightOperand
 		//      a ** b - c
 		//             ^token; leftOperand = b. Return b to the caller as a rightOperand
-		var consumeCurrentOperator bool
-		if operator == ast.KindAsteriskAsteriskToken {
-			consumeCurrentOperator = newPrecedence >= precedence
-		} else {
-			consumeCurrentOperator = newPrecedence > precedence
+		if !shouldConsumeBinaryOperator(operator, newPrecedence, precedence) {
+			break
 		}
-		if !consumeCurrentOperator {
+		if p.hasPrecedingLineBreak() && (p.scanner.HasUnicodeEscape() || p.scanner.HasExtendedUnicodeEscape()) && ast.NodeIsPresent(leftOperand) {
 			break
 		}
 		if operator == ast.KindInKeyword && p.inDisallowInContext() {
@@ -4632,21 +4784,42 @@ func (p *Parser) parseBinaryExpressionRest(precedence ast.OperatorPrecedence, le
 				break
 			} else {
 				p.nextToken()
-				// When we have 'a ## b as SomeType' or 'a ## b satisfies SomeType', where ## is some binary
-				// operator, we want to stop parsing on any following operator with a higher precedence than ##
-				// because continuing would make it impossible to erase the `as` or `satisfies` without changing
-				// the meaning of the expression. See https://github.com/microsoft/TypeScript/issues/63527.
+				// When we have 'a ## b as SomeType $$ c' or 'a ## b satisfies SomeType $$ c', where ## and $$
+				// are binary operators, we want to stop parsing when $$ would bind before ## after erasing the
+				// assertion. See https://github.com/microsoft/TypeScript/issues/63527.
 				lastPrecedence := ast.OperatorPrecedenceHighest
-				if ast.IsBinaryExpression(lastOperand) {
+				unaryOperator := ast.KindUnknown
+				// Unary expressions cannot be exposed on the left of '**', but update expressions can.
+				switch lastOperand.Kind {
+				case ast.KindBinaryExpression:
 					lastPrecedence = ast.GetBinaryOperatorPrecedence(lastOperand.AsBinaryExpression().OperatorToken.Kind)
+				case ast.KindPrefixUnaryExpression:
+					if op := lastOperand.AsPrefixUnaryExpression().Operator; op != ast.KindPlusPlusToken && op != ast.KindMinusMinusToken {
+						unaryOperator = op
+					}
+				case ast.KindDeleteExpression:
+					unaryOperator = ast.KindDeleteKeyword
+				case ast.KindTypeOfExpression:
+					unaryOperator = ast.KindTypeOfKeyword
+				case ast.KindVoidExpression:
+					unaryOperator = ast.KindVoidKeyword
+				case ast.KindAwaitExpression:
+					unaryOperator = ast.KindAwaitKeyword
+				case ast.KindTypeAssertionExpression:
+					unaryOperator = ast.KindLessThanToken
 				}
 				if operator == ast.KindSatisfiesKeyword {
 					leftOperand = p.makeSatisfiesExpression(leftOperand, p.parseType())
 				} else {
 					leftOperand = p.makeAsExpression(leftOperand, p.parseType())
 				}
-				// Stop if the precedence of the next operator is too high.
-				if ast.GetBinaryOperatorPrecedence(p.reScanGreaterThanToken()) > lastPrecedence {
+				// Stop if the next operator would bind before the last operator when the assertion is erased.
+				nextOperator := p.reScanGreaterThanToken()
+				nextPrecedence := ast.GetBinaryOperatorPrecedence(nextOperator)
+				if nextOperator == ast.KindAsteriskAsteriskToken && unaryOperator != ast.KindUnknown {
+					p.reportInvalidExponentiationLeftOperand(lastOperand, unaryOperator)
+				}
+				if shouldConsumeBinaryOperator(nextOperator, nextPrecedence, lastPrecedence) {
 					break
 				}
 			}
@@ -4667,7 +4840,7 @@ func (p *Parser) makeAsExpression(left *ast.Expression, right *ast.TypeNode) *as
 }
 
 func (p *Parser) makeBinaryExpression(left *ast.Expression, operatorToken *ast.Node, right *ast.Expression, pos int) *ast.Node {
-	return p.finishNode(p.factory.NewBinaryExpression(nil /*modifiers*/, left, nil /*typeNode*/, operatorToken, right), pos)
+	return p.checkCommonJSModuleIndicator(p.finishNode(p.factory.NewBinaryExpression(nil /*modifiers*/, left, nil /*typeNode*/, operatorToken, right), pos))
 }
 
 func (p *Parser) parseUnaryExpressionOrHigher() *ast.Expression {
@@ -4697,16 +4870,20 @@ func (p *Parser) parseUnaryExpressionOrHigher() *ast.Expression {
 	unaryOperator := p.token
 	simpleUnaryExpression := p.parseSimpleUnaryExpression()
 	if p.token == ast.KindAsteriskAsteriskToken {
-		pos := scanner.SkipTrivia(p.sourceText, simpleUnaryExpression.Pos())
-		end := simpleUnaryExpression.End()
-		if simpleUnaryExpression.Kind == ast.KindTypeAssertionExpression {
-			p.parseErrorAt(pos, end, diagnostics.A_type_assertion_expression_is_not_allowed_in_the_left_hand_side_of_an_exponentiation_expression_Consider_enclosing_the_expression_in_parentheses)
-		} else {
-			debug.Assert(isKeywordOrPunctuation(unaryOperator))
-			p.parseErrorAt(pos, end, diagnostics.An_unary_expression_with_the_0_operator_is_not_allowed_in_the_left_hand_side_of_an_exponentiation_expression_Consider_enclosing_the_expression_in_parentheses, scanner.TokenToString(unaryOperator))
-		}
+		p.reportInvalidExponentiationLeftOperand(simpleUnaryExpression, unaryOperator)
 	}
 	return simpleUnaryExpression
+}
+
+func (p *Parser) reportInvalidExponentiationLeftOperand(expression *ast.Expression, unaryOperator ast.Kind) {
+	pos := scanner.SkipTrivia(p.sourceText, expression.Pos())
+	end := expression.End()
+	if expression.Kind == ast.KindTypeAssertionExpression {
+		p.parseErrorAt(pos, end, diagnostics.A_type_assertion_expression_is_not_allowed_in_the_left_hand_side_of_an_exponentiation_expression_Consider_enclosing_the_expression_in_parentheses)
+	} else {
+		debug.Assert(isKeywordOrPunctuation(unaryOperator))
+		p.parseErrorAt(pos, end, diagnostics.An_unary_expression_with_the_0_operator_is_not_allowed_in_the_left_hand_side_of_an_exponentiation_expression_Consider_enclosing_the_expression_in_parentheses, scanner.TokenToString(unaryOperator))
+	}
 }
 
 func (p *Parser) isUpdateExpression() bool {
@@ -4987,16 +5164,27 @@ func (p *Parser) parseJsxTagName() *ast.Expression {
 	pos := p.nodePos()
 	p.scanJsxIdentifier()
 	isThis := p.token == ast.KindThisKeyword
-	tagName := p.parseIdentifierNameErrorOnUnicodeEscapeSequence()
+	tagName := p.parseJsxIdentifierName()
 	if p.parseOptional(ast.KindColonToken) {
 		p.scanJsxIdentifier()
-		return p.finishNode(p.factory.NewJsxNamespacedName(tagName, p.parseIdentifierNameErrorOnUnicodeEscapeSequence()), pos)
+		return p.finishNode(p.factory.NewJsxNamespacedName(tagName, p.parseJsxIdentifierName()), pos)
 	}
 	if isThis {
 		result := p.factory.NewKeywordExpression(ast.KindThisKeyword)
 		return p.finishNode(result, pos)
 	}
 	return tagName
+}
+
+func (p *Parser) parseJsxIdentifierName() *ast.Node {
+	if p.token == ast.KindPrivateIdentifier {
+		// '#' is not a valid JSX identifier character. Consume the private identifier and produce a missing
+		// identifier, as parseRightSideOfDot does for `<a.#b />`.
+		p.parseErrorAtCurrentToken(diagnostics.Identifier_expected)
+		p.nextToken()
+		return p.createMissingIdentifier()
+	}
+	return p.parseIdentifierNameErrorOnUnicodeEscapeSequence()
 }
 
 func (p *Parser) parseJsxAttributes() *ast.Node {
@@ -5024,10 +5212,10 @@ func (p *Parser) parseJsxSpreadAttribute() *ast.Node {
 func (p *Parser) parseJsxAttributeName() *ast.Node {
 	pos := p.nodePos()
 	p.scanJsxIdentifier()
-	attrName := p.parseIdentifierNameErrorOnUnicodeEscapeSequence()
+	attrName := p.parseJsxIdentifierName()
 	if p.parseOptional(ast.KindColonToken) {
 		p.scanJsxIdentifier()
-		return p.finishNode(p.factory.NewJsxNamespacedName(attrName, p.parseIdentifierNameErrorOnUnicodeEscapeSequence()), pos)
+		return p.finishNode(p.factory.NewJsxNamespacedName(attrName, p.parseJsxIdentifierName()), pos)
 	}
 	return attrName
 }
@@ -5035,13 +5223,15 @@ func (p *Parser) parseJsxAttributeName() *ast.Node {
 func (p *Parser) parseJsxAttributeValue() *ast.Expression {
 	if p.token == ast.KindEqualsToken {
 		if p.scanJsxAttributeValue() == ast.KindStringLiteral {
-			return p.parseLiteralExpression(false /*intern*/)
+			return p.parseLiteralExpression()
 		}
 		if p.token == ast.KindOpenBraceToken {
 			return p.parseJsxExpression( /*inExpressionContext*/ true)
 		}
 		if p.token == ast.KindLessThanToken {
-			return p.parseJsxElementOrSelfClosingElementOrFragment(true /*inExpressionContext*/, -1, nil, false)
+			// An attribute value must be a single JsxAttributeValue, so don't allow the sibling-element
+			// recovery to wrap it in a synthetic binary expression.
+			return p.parseJsxElementOrSelfClosingElementOrFragment(true /*inExpressionContext*/, -1 /*topInvalidNodePosition*/, nil /*openingTag*/, true /*mustBeUnary*/)
 		}
 		p.parseErrorAtCurrentToken(diagnostics.X_or_JSX_element_expected)
 	}
@@ -5191,8 +5381,8 @@ func (p *Parser) parseLeftHandSideExpressionOrHigher() *ast.Expression {
 			// This is an 'import.*' metaproperty (i.e. 'import.meta')
 			p.nextToken() // advance past the 'import'
 			p.nextToken() // advance past the dot
-			expression = p.finishNode(p.factory.NewMetaProperty(ast.KindImportKeyword, p.parseIdentifierName()), pos)
-			if expression.Text() == "defer" {
+			expression = p.finishNode(p.factory.NewMetaProperty(ast.KindImportKeyword, p.parseImportMetaPropertyName()), pos)
+			if ast.IsImportPhaseMetaProperty(expression) {
 				if p.token == ast.KindOpenParenToken || p.token == ast.KindLessThanToken {
 					p.sourceFlags |= ast.NodeFlagsPossiblyContainsDynamicImport
 				}
@@ -5217,6 +5407,16 @@ func (p *Parser) nextTokenIsDot() bool {
 	return p.nextToken() == ast.KindDotToken
 }
 
+func (p *Parser) parseImportMetaPropertyName() *ast.Node {
+	switch p.token {
+	case ast.KindDeferKeyword, ast.KindSourceKeyword:
+		if p.currentImportPhaseModifier() == ast.KindUnknown {
+			p.parseErrorAtCurrentToken(diagnostics.Keywords_cannot_contain_escape_characters)
+		}
+	}
+	return p.parseIdentifierName()
+}
+
 func (p *Parser) parseSuperExpression() *ast.Expression {
 	pos := p.nodePos()
 	expression := p.parseKeywordExpression()
@@ -5224,10 +5424,19 @@ func (p *Parser) parseSuperExpression() *ast.Expression {
 		startPos := p.nodePos()
 		typeArguments := p.tryParseTypeArgumentsInExpression()
 		if typeArguments != nil {
-			p.parseErrorAt(startPos, p.nodePos(), diagnostics.X_super_may_not_use_type_arguments)
-			if !p.isTemplateStartOfTaggedTemplate() {
-				expression = p.finishNode(p.factory.NewExpressionWithTypeArguments(expression, typeArguments), pos)
+			if p.isTemplateStartOfTaggedTemplate() {
+				// A template following `super<...>` parses as a tagged template whose tag is a recovered
+				// `super.` property access. End the property access at `super` with a missing identifier
+				// at `startPos`, and place the type arguments on the tagged template so they stay inside
+				// the AST with non-overlapping ranges. Only the missing member access is reported, as for
+				// `super` followed by a template without type arguments.
+				p.parseErrorAtCurrentToken(diagnostics.X_super_must_be_followed_by_an_argument_list_or_member_access)
+				name := p.createMissingIdentifierAt(startPos)
+				access := p.finishNodeWithEnd(p.factory.NewPropertyAccessExpression(expression, nil /*questionDotToken*/, name, ast.NodeFlagsNone), pos, startPos)
+				return p.parseTaggedTemplateRest(pos, access, nil /*questionDotToken*/, typeArguments)
 			}
+			p.parseErrorAt(startPos, p.nodePos(), diagnostics.X_super_may_not_use_type_arguments)
+			expression = p.finishNode(p.factory.NewExpressionWithTypeArguments(expression, typeArguments), pos)
 		}
 	}
 	if p.token == ast.KindOpenParenToken || p.token == ast.KindDotToken || p.token == ast.KindOpenBracketToken {
@@ -5439,21 +5648,11 @@ func (p *Parser) tryReparseOptionalChain(node *ast.Expression) bool {
 }
 
 func (p *Parser) parseElementAccessExpressionRest(pos int, expression *ast.Expression, questionDotToken *ast.Node) *ast.Node {
-	var argumentExpression *ast.Expression
+	argumentExpression := p.createMissingIdentifier()
 	if p.token == ast.KindCloseBracketToken {
 		p.parseErrorAt(p.nodePos(), p.nodePos(), diagnostics.An_element_access_expression_should_take_an_argument)
-		argumentExpression = p.createMissingIdentifier()
 	} else {
-		argument := p.parseExpressionAllowIn()
-		switch argument.Kind {
-		case ast.KindStringLiteral:
-			argument.AsStringLiteral().Text = p.internIdentifier(argument.Text())
-		case ast.KindNoSubstitutionTemplateLiteral:
-			argument.AsNoSubstitutionTemplateLiteral().Text = p.internIdentifier(argument.Text())
-		case ast.KindNumericLiteral:
-			argument.AsNumericLiteral().Text = p.internIdentifier(argument.Text())
-		}
-		argumentExpression = argument
+		argumentExpression = p.parseExpressionAllowIn()
 	}
 	p.parseExpected(ast.KindCloseBracketToken)
 	isOptionalChain := questionDotToken != nil || p.tryReparseOptionalChain(expression)
@@ -5481,7 +5680,7 @@ func (p *Parser) parseCallExpressionRest(pos int, expression *ast.Expression) *a
 			inner := expression
 			argumentList := p.parseArgumentList()
 			isOptionalChain := questionDotToken != nil || p.tryReparseOptionalChain(expression)
-			expression = p.checkJSSyntax(p.finishNode(p.factory.NewCallExpression(expression, questionDotToken, typeArguments, argumentList, core.IfElse(isOptionalChain, ast.NodeFlagsOptionalChain, ast.NodeFlagsNone)), pos))
+			expression = p.checkCommonJSModuleIndicator(p.checkJSSyntax(p.finishNode(p.factory.NewCallExpression(expression, questionDotToken, typeArguments, argumentList, core.IfElse(isOptionalChain, ast.NodeFlagsOptionalChain, ast.NodeFlagsNone)), pos)))
 			p.unparseExpressionWithTypeArguments(inner, typeArguments, expression)
 			continue
 		}
@@ -5504,7 +5703,7 @@ func (p *Parser) parseArgumentList() *ast.NodeList {
 }
 
 func (p *Parser) parseArgumentExpression() *ast.Expression {
-	return doInContext(p, ast.NodeFlagsDisallowInContext|ast.NodeFlagsDecoratorContext, false, (*Parser).parseArgumentOrArrayLiteralElement)
+	return p.doInContext(ast.NodeFlagsDisallowInContext|ast.NodeFlagsDecoratorContext, false, (*Parser).parseArgumentOrArrayLiteralElement)
 }
 
 func (p *Parser) parseArgumentOrArrayLiteralElement() *ast.Expression {
@@ -5528,7 +5727,7 @@ func (p *Parser) parseTaggedTemplateRest(pos int, tag *ast.Expression, questionD
 	var template *ast.Expression
 	if p.token == ast.KindNoSubstitutionTemplateLiteral {
 		p.reScanTemplateToken(true /*isTaggedTemplate*/)
-		template = p.parseLiteralExpression(false /*intern*/)
+		template = p.parseLiteralExpression()
 	} else {
 		template = p.parseTemplateExpression(true /*isTaggedTemplate*/)
 	}
@@ -5569,7 +5768,7 @@ func (p *Parser) parsePrimaryExpression() *ast.Expression {
 		}
 		fallthrough
 	case ast.KindNumericLiteral, ast.KindBigIntLiteral, ast.KindStringLiteral:
-		return p.parseLiteralExpression(false /*intern*/)
+		return p.parseLiteralExpression()
 	case ast.KindThisKeyword, ast.KindSuperKeyword, ast.KindNullKeyword, ast.KindTrueKeyword, ast.KindFalseKeyword:
 		return p.parseKeywordExpression()
 	case ast.KindOpenParenToken:
@@ -5596,7 +5795,7 @@ func (p *Parser) parsePrimaryExpression() *ast.Expression {
 		return p.parseNewExpressionOrNewDotTarget()
 	case ast.KindSlashToken, ast.KindSlashEqualsToken:
 		if p.reScanSlashToken() == ast.KindRegularExpressionLiteral {
-			return p.parseLiteralExpression(false /*intern*/)
+			return p.parseLiteralExpression()
 		}
 	case ast.KindTemplateHead:
 		return p.parseTemplateExpression(false /*isTaggedTemplate*/)
@@ -5676,12 +5875,12 @@ func (p *Parser) parseObjectLiteralElement() *ast.Node {
 		equalsToken := p.parseOptionalToken(ast.KindEqualsToken)
 		var initializer *ast.Expression
 		if equalsToken != nil {
-			initializer = doInContext(p, ast.NodeFlagsDisallowInContext, false, (*Parser).parseAssignmentExpressionOrHigher)
+			initializer = p.doInContext(ast.NodeFlagsDisallowInContext, false, (*Parser).parseAssignmentExpressionOrHigher)
 		}
 		node = p.factory.NewShorthandPropertyAssignment(modifiers, name, postfixToken, nil /*typeNode*/, equalsToken, initializer)
 	} else {
 		p.parseExpected(ast.KindColonToken)
-		initializer := doInContext(p, ast.NodeFlagsDisallowInContext, false, (*Parser).parseAssignmentExpressionOrHigher)
+		initializer := p.doInContext(ast.NodeFlagsDisallowInContext, false, (*Parser).parseAssignmentExpressionOrHigher)
 		node = p.factory.NewPropertyAssignment(modifiers, name, postfixToken, nil /*typeNode*/, initializer)
 	}
 	p.finishNode(node, pos)
@@ -5708,11 +5907,11 @@ func (p *Parser) parseFunctionExpression() *ast.Expression {
 	var name *ast.Node
 	switch {
 	case isGenerator && isAsync:
-		name = doInContext(p, ast.NodeFlagsYieldContext|ast.NodeFlagsAwaitContext, true, (*Parser).parseOptionalBindingIdentifier)
+		name = p.doInContext(ast.NodeFlagsYieldContext|ast.NodeFlagsAwaitContext, true, (*Parser).parseOptionalBindingIdentifier)
 	case isGenerator:
-		name = doInContext(p, ast.NodeFlagsYieldContext, true, (*Parser).parseOptionalBindingIdentifier)
+		name = p.doInContext(ast.NodeFlagsYieldContext, true, (*Parser).parseOptionalBindingIdentifier)
 	case isAsync:
-		name = doInContext(p, ast.NodeFlagsAwaitContext, true, (*Parser).parseOptionalBindingIdentifier)
+		name = p.doInContext(ast.NodeFlagsAwaitContext, true, (*Parser).parseOptionalBindingIdentifier)
 	default:
 		name = p.parseOptionalBindingIdentifier()
 	}
@@ -5743,7 +5942,7 @@ func (p *Parser) parseDecoratedExpression() *ast.Expression {
 		return p.parseClassDeclarationOrExpression(pos, jsdoc, modifiers, ast.KindClassExpression)
 	}
 	p.parseErrorAt(p.nodePos(), p.nodePos(), diagnostics.Expression_expected)
-	return p.finishNode(p.factory.NewMissingDeclaration(modifiers), pos)
+	return p.createMissingIdentifier()
 }
 
 func (p *Parser) unparseExpressionWithTypeArguments(expression *ast.Node, typeArguments *ast.NodeList, result *ast.Node) {
@@ -5792,12 +5991,9 @@ func (p *Parser) parseKeywordExpression() *ast.Node {
 	return p.finishNode(result, pos)
 }
 
-func (p *Parser) parseLiteralExpression(intern bool) *ast.Node {
+func (p *Parser) parseLiteralExpression() *ast.Node {
 	pos := p.nodePos()
 	text := p.scanner.TokenValue()
-	if intern {
-		text = p.internIdentifier(text)
-	}
 	tokenFlags := p.scanner.TokenFlags()
 	var result *ast.Node
 	switch p.token {
@@ -5866,7 +6062,7 @@ func (p *Parser) createIdentifierWithDiagnostic(isIdentifier bool, diagnosticMes
 		}
 		text := p.scanner.TokenValue()
 		p.nextTokenWithoutCheck()
-		return p.finishNode(p.newIdentifier(p.internIdentifier(text)), pos)
+		return p.finishNode(p.newIdentifier(text), pos)
 	}
 	if p.token == ast.KindPrivateIdentifier {
 		if privateIdentifierDiagnosticMessage != nil {
@@ -5901,18 +6097,6 @@ func (p *Parser) createIdentifierWithDiagnostic(isIdentifier bool, diagnosticMes
 		}
 	}
 	return p.createMissingIdentifier()
-}
-
-func (p *Parser) internIdentifier(text string) string {
-	if identifier, ok := p.identifiers[text]; ok {
-		return identifier
-	}
-	identifier := text
-	if p.identifiers == nil {
-		p.identifiers = make(map[string]string)
-	}
-	p.identifiers[identifier] = identifier
-	return identifier
 }
 
 func (p *Parser) newNodeList(loc core.TextRange, nodes []*ast.Node) *ast.NodeList {
@@ -6079,7 +6263,7 @@ func (p *Parser) isStartOfStatement() bool {
 	case ast.KindConstKeyword, ast.KindExportKeyword:
 		return p.isStartOfDeclaration()
 	case ast.KindAsyncKeyword, ast.KindDeclareKeyword, ast.KindInterfaceKeyword, ast.KindModuleKeyword, ast.KindNamespaceKeyword,
-		ast.KindTypeKeyword, ast.KindGlobalKeyword, ast.KindDeferKeyword:
+		ast.KindTypeKeyword, ast.KindGlobalKeyword, ast.KindDeferKeyword, ast.KindSourceKeyword:
 		// When these don't start a declaration, they're an identifier in an expression statement
 		return true
 	case ast.KindAccessorKeyword, ast.KindPublicKeyword, ast.KindPrivateKeyword, ast.KindProtectedKeyword, ast.KindStaticKeyword,
@@ -6128,7 +6312,7 @@ func (p *Parser) scanStartOfDeclaration() bool {
 		//   I {}
 		//
 		// could be legal, it would add complexity for very little gain.
-		case ast.KindInterfaceKeyword, ast.KindTypeKeyword, ast.KindDeferKeyword:
+		case ast.KindInterfaceKeyword, ast.KindTypeKeyword, ast.KindDeferKeyword, ast.KindSourceKeyword:
 			return p.nextTokenIsIdentifierOnSameLine()
 		case ast.KindModuleKeyword, ast.KindNamespaceKeyword:
 			return p.nextTokenIsIdentifierOrStringLiteralOnSameLine()
@@ -6151,7 +6335,7 @@ func (p *Parser) scanStartOfDeclaration() bool {
 			return p.token == ast.KindOpenBraceToken || p.token == ast.KindIdentifier || p.token == ast.KindExportKeyword
 		case ast.KindImportKeyword:
 			p.nextToken()
-			return p.token == ast.KindDeferKeyword || p.token == ast.KindStringLiteral || p.token == ast.KindAsteriskToken || p.token == ast.KindOpenBraceToken || tokenIsIdentifierOrKeyword(p.token)
+			return p.token == ast.KindDeferKeyword || p.token == ast.KindSourceKeyword || p.token == ast.KindStringLiteral || p.token == ast.KindAsteriskToken || p.token == ast.KindOpenBraceToken || tokenIsIdentifierOrKeyword(p.token)
 		case ast.KindExportKeyword:
 			p.nextToken()
 			if p.token == ast.KindEqualsToken || p.token == ast.KindAsteriskToken || p.token == ast.KindOpenBraceToken ||
@@ -6383,7 +6567,7 @@ func (p *Parser) setContextFlags(flags ast.NodeFlags, value bool) {
 	}
 }
 
-func doInContext[T any](p *Parser, flags ast.NodeFlags, value bool, f func(p *Parser) T) T {
+func (p *Parser) doInContext[T any](flags ast.NodeFlags, value bool, f func(p *Parser) T) T {
 	saveContextFlags := p.contextFlags
 	p.setContextFlags(flags, value)
 	result := f(p)

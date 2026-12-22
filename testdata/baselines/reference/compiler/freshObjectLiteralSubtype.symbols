@@ -22,14 +22,14 @@ f1().msg
 >f1 : Symbol(f1, Decl(freshObjectLiteralSubtype.ts, 0, 0))
 >msg : Symbol(msg, Decl(freshObjectLiteralSubtype.ts, 7, 41))
 
-// Repro from https://github.com/microsoft/typescript-go/issues/1742
+// Repro from https://github.com/microsoft/TypeScript/tsc/issues/1742
 
 function validate() {
 >validate : Symbol(validate, Decl(freshObjectLiteralSubtype.ts, 9, 8))
 
     if(Math.random() > 0.5) {
 >Math.random : Symbol(Math.random, Decl(lib.es5.d.ts, --, --))
->Math : Symbol(Math, Decl(lib.es5.d.ts, --, --), Decl(lib.es5.d.ts, --, --), Decl(lib.es2015.core.d.ts, --, --), Decl(lib.es2015.symbol.wellknown.d.ts, --, --), Decl(lib.es2025.float16.d.ts, --, --))
+>Math : Symbol(Math, Decl(lib.es5.d.ts, --, --), Decl(lib.es5.d.ts, --, --), Decl(lib.es2015.core.d.ts, --, --), Decl(lib.es2015.symbol.wellknown.d.ts, --, --), Decl(lib.es2025.float16.d.ts, --, --) ... and 1 more)
 >random : Symbol(Math.random, Decl(lib.es5.d.ts, --, --))
 
         return utilValidate();
@@ -58,12 +58,12 @@ declare function utilValidate(): {
 >msg : Symbol(msg, Decl(freshObjectLiteralSubtype.ts, 25, 19))
 }
 
-validate().msg; // Error in TSGO
+validate().msg; // Was incorrectly an error
 >validate().msg : Symbol(msg, Decl(freshObjectLiteralSubtype.ts, 22, 19), Decl(freshObjectLiteralSubtype.ts, 25, 19))
 >validate : Symbol(validate, Decl(freshObjectLiteralSubtype.ts, 9, 8))
 >msg : Symbol(msg, Decl(freshObjectLiteralSubtype.ts, 22, 19), Decl(freshObjectLiteralSubtype.ts, 25, 19))
 
-// https://github.com/microsoft/typescript-go/issues/1761
+// https://github.com/microsoft/TypeScript/tsc/issues/1761
 
 function normalise_trace_logs([log]: any[]) {
 >normalise_trace_logs : Symbol(normalise_trace_logs, Decl(freshObjectLiteralSubtype.ts, 29, 15))

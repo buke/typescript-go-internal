@@ -34,11 +34,28 @@ func EvalNodeScript[T any](t testing.TB, script string, dir string, args ...stri
 
 // EvalNodeScriptWithTS is like EvalNodeScript, but provides the TypeScript
 // library to the script as the first argument.
+func typeScriptJSPath() string {
+	candidates := []string{
+		filepath.Join(repo.RootPath(), "node_modules", "typescript", "lib", "typescript.js"),
+		filepath.Join(repo.RootPath(), "..", "node_modules", "typescript", "lib", "typescript.js"),
+	}
+	for _, candidate := range candidates {
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	return ""
+}
+
 func EvalNodeScriptWithTS[T any](t testing.TB, script string, dir string, args ...string) (result T, err error) {
 	if dir == "" {
 		dir = t.TempDir()
 	}
-	tsSrc := tspath.NormalizePath(filepath.Join(repo.RootPath(), "node_modules/typescript/lib/typescript.js"))
+	tsPath := typeScriptJSPath()
+	if tsPath == "" {
+		return result, fmt.Errorf("TypeScript JS library not found")
+	}
+	tsSrc := tspath.NormalizePath(tsPath)
 	if tsSrc[0] == '/' {
 		tsSrc = "file://" + tsSrc
 	} else {
@@ -54,6 +71,13 @@ func SkipIfNoNodeJS(t testing.TB) {
 	t.Helper()
 	if getNodeExeOnce() == "" {
 		t.Skip("Node.js not found")
+	}
+}
+
+func SkipIfNoTypeScriptJS(t testing.TB) {
+	t.Helper()
+	if typeScriptJSPath() == "" {
+		t.Skip("TypeScript JS library not found")
 	}
 }
 

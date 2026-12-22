@@ -2,7 +2,7 @@ currentDirectory::/home/src/workspaces/project
 useCaseSensitiveFileNames::true
 Input::
 
-tsgo --build --help --locale en
+tsc --build --help --locale en
 ExitStatus:: Success
 Output::
 Version FakeTSVersion
@@ -133,6 +133,9 @@ Generate pprof CPU/memory profiles to the given directory.
 
 [94m--checkers[39m
 Set the number of checkers per project.
+
+[94m--runExternalCode[39m
+Allow loading external content mapper plugins that execute code during compilation.
 
 [94m--verbose, -v[39m
 Enable verbose logging.

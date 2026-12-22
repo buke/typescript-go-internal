@@ -1,0 +1,27 @@
+package fourslash_test
+
+import (
+	"testing"
+
+	"github.com/buke/typescript-go-internal/v7/pkg/fourslash"
+	"github.com/buke/typescript-go-internal/v7/pkg/testutil"
+)
+
+func TestJsdocSatisfiesTagRename(t *testing.T) {
+	t.Parallel()
+	defer testutil.RecoverAndFail(t, "Panic on fourslash test")
+	const content = `// @noEmit: true
+// @allowJS: true
+// @checkJs: true
+// @filename: /a.js
+/**
+ * @typedef {Object} T
+ * @property {number} a
+ */
+
+/** @satisfies {/**/T} comment */
+const foo = { a: 1 };`
+	f, done := fourslash.NewFourslash(t, nil /*capabilities*/, content)
+	defer done()
+	f.VerifyBaselineRename(t, nil /*preferences*/, "")
+}

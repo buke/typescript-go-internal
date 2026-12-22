@@ -8,9 +8,14 @@ import (
 	"sync"
 
 	"github.com/buke/typescript-go-internal/v7/pkg/diagnostics"
+	"github.com/buke/typescript-go-internal/v7/pkg/locale"
 	"github.com/buke/typescript-go-internal/v7/pkg/lsp/lsproto"
 	"github.com/buke/typescript-go-internal/v7/pkg/project"
 )
+
+// Ensure, that ClientMock does implement project.Client.
+// If this is not the case, regenerate this file with moq.
+var _ project.Client = &ClientMock{}
 
 // ClientMock is a mock implementation of project.Client.
 //
@@ -18,6 +23,9 @@ import (
 //
 //		// make and configure a mocked project.Client
 //		mockedClient := &ClientMock{
+//			GetLocaleFunc: func() locale.Locale {
+//				panic("mock out the GetLocale method")
+//			},
 //			IsActiveFunc: func() bool {
 //				panic("mock out the IsActive method")
 //			},
@@ -39,8 +47,14 @@ import (
 //			RefreshInlayHintsFunc: func(ctx context.Context) error {
 //				panic("mock out the RefreshInlayHints method")
 //			},
+//			RegisterContentMapperSelectorsFunc: func(ctx context.Context, selectors []project.ContentMapperSelector) error {
+//				panic("mock out the RegisterContentMapperSelectors method")
+//			},
 //			SendTelemetryFunc: func(ctx context.Context, telemetry lsproto.TelemetryEvent) error {
 //				panic("mock out the SendTelemetry method")
+//			},
+//			SetLocaleFunc: func(localeMoqParam string)  {
+//				panic("mock out the SetLocale method")
 //			},
 //			UnwatchFilesFunc: func(ctx context.Context, id project.WatcherID) error {
 //				panic("mock out the UnwatchFiles method")
@@ -55,6 +69,9 @@ import (
 //
 //	}
 type ClientMock struct {
+	// GetLocaleFunc mocks the GetLocale method.
+	GetLocaleFunc func() locale.Locale
+
 	// IsActiveFunc mocks the IsActive method.
 	IsActiveFunc func() bool
 
@@ -76,8 +93,14 @@ type ClientMock struct {
 	// RefreshInlayHintsFunc mocks the RefreshInlayHints method.
 	RefreshInlayHintsFunc func(ctx context.Context) error
 
+	// RegisterContentMapperSelectorsFunc mocks the RegisterContentMapperSelectors method.
+	RegisterContentMapperSelectorsFunc func(ctx context.Context, selectors []project.ContentMapperSelector) error
+
 	// SendTelemetryFunc mocks the SendTelemetry method.
 	SendTelemetryFunc func(ctx context.Context, telemetry lsproto.TelemetryEvent) error
+
+	// SetLocaleFunc mocks the SetLocale method.
+	SetLocaleFunc func(localeMoqParam string)
 
 	// UnwatchFilesFunc mocks the UnwatchFiles method.
 	UnwatchFilesFunc func(ctx context.Context, id project.WatcherID) error
@@ -87,9 +110,10 @@ type ClientMock struct {
 
 	// calls tracks calls to the methods.
 	calls struct {
+		// GetLocale holds details about calls to the GetLocale method.
+		GetLocale []struct{}
 		// IsActive holds details about calls to the IsActive method.
-		IsActive []struct {
-		}
+		IsActive []struct{}
 		// ProgressFinish holds details about calls to the ProgressFinish method.
 		ProgressFinish []struct {
 			// Message is the message argument value.
@@ -126,12 +150,24 @@ type ClientMock struct {
 			// Ctx is the ctx argument value.
 			Ctx context.Context
 		}
+		// RegisterContentMapperSelectors holds details about calls to the RegisterContentMapperSelectors method.
+		RegisterContentMapperSelectors []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Selectors is the selectors argument value.
+			Selectors []project.ContentMapperSelector
+		}
 		// SendTelemetry holds details about calls to the SendTelemetry method.
 		SendTelemetry []struct {
 			// Ctx is the ctx argument value.
 			Ctx context.Context
 			// Telemetry is the telemetry argument value.
 			Telemetry lsproto.TelemetryEvent
+		}
+		// SetLocale holds details about calls to the SetLocale method.
+		SetLocale []struct {
+			// LocaleMoqParam is the localeMoqParam argument value.
+			LocaleMoqParam string
 		}
 		// UnwatchFiles holds details about calls to the UnwatchFiles method.
 		UnwatchFiles []struct {
@@ -150,29 +186,54 @@ type ClientMock struct {
 			Watchers []*lsproto.FileSystemWatcher
 		}
 	}
-	lockIsActive           sync.RWMutex
-	lockProgressFinish     sync.RWMutex
-	lockProgressStart      sync.RWMutex
-	lockPublishDiagnostics sync.RWMutex
-	lockRefreshCodeLens    sync.RWMutex
-	lockRefreshDiagnostics sync.RWMutex
-	lockRefreshInlayHints  sync.RWMutex
-	lockSendTelemetry      sync.RWMutex
-	lockUnwatchFiles       sync.RWMutex
-	lockWatchFiles         sync.RWMutex
+	lockGetLocale                      sync.RWMutex
+	lockIsActive                       sync.RWMutex
+	lockProgressFinish                 sync.RWMutex
+	lockProgressStart                  sync.RWMutex
+	lockPublishDiagnostics             sync.RWMutex
+	lockRefreshCodeLens                sync.RWMutex
+	lockRefreshDiagnostics             sync.RWMutex
+	lockRefreshInlayHints              sync.RWMutex
+	lockRegisterContentMapperSelectors sync.RWMutex
+	lockSendTelemetry                  sync.RWMutex
+	lockSetLocale                      sync.RWMutex
+	lockUnwatchFiles                   sync.RWMutex
+	lockWatchFiles                     sync.RWMutex
+}
+
+// GetLocale calls GetLocaleFunc.
+func (mock *ClientMock) GetLocale() locale.Locale {
+	callInfo := struct{}{}
+	mock.lockGetLocale.Lock()
+	mock.calls.GetLocale = append(mock.calls.GetLocale, callInfo)
+	mock.lockGetLocale.Unlock()
+	if mock.GetLocaleFunc == nil {
+		var localeOut locale.Locale
+		return localeOut
+	}
+	return mock.GetLocaleFunc()
+}
+
+// GetLocaleCalls gets all the calls that were made to GetLocale.
+// Check the length with:
+//
+//	len(mockedClient.GetLocaleCalls())
+func (mock *ClientMock) GetLocaleCalls() []struct{} {
+	var calls []struct{}
+	mock.lockGetLocale.RLock()
+	calls = mock.calls.GetLocale
+	mock.lockGetLocale.RUnlock()
+	return calls
 }
 
 // IsActive calls IsActiveFunc.
 func (mock *ClientMock) IsActive() bool {
-	callInfo := struct {
-	}{}
+	callInfo := struct{}{}
 	mock.lockIsActive.Lock()
 	mock.calls.IsActive = append(mock.calls.IsActive, callInfo)
 	mock.lockIsActive.Unlock()
 	if mock.IsActiveFunc == nil {
-		var (
-			bOut bool
-		)
+		var bOut bool
 		return bOut
 	}
 	return mock.IsActiveFunc()
@@ -182,10 +243,8 @@ func (mock *ClientMock) IsActive() bool {
 // Check the length with:
 //
 //	len(mockedClient.IsActiveCalls())
-func (mock *ClientMock) IsActiveCalls() []struct {
-} {
-	var calls []struct {
-	}
+func (mock *ClientMock) IsActiveCalls() []struct{} {
+	var calls []struct{}
 	mock.lockIsActive.RLock()
 	calls = mock.calls.IsActive
 	mock.lockIsActive.RUnlock()
@@ -277,9 +336,7 @@ func (mock *ClientMock) PublishDiagnostics(ctx context.Context, params *lsproto.
 	mock.calls.PublishDiagnostics = append(mock.calls.PublishDiagnostics, callInfo)
 	mock.lockPublishDiagnostics.Unlock()
 	if mock.PublishDiagnosticsFunc == nil {
-		var (
-			errOut error
-		)
+		var errOut error
 		return errOut
 	}
 	return mock.PublishDiagnosticsFunc(ctx, params)
@@ -314,9 +371,7 @@ func (mock *ClientMock) RefreshCodeLens(ctx context.Context) error {
 	mock.calls.RefreshCodeLens = append(mock.calls.RefreshCodeLens, callInfo)
 	mock.lockRefreshCodeLens.Unlock()
 	if mock.RefreshCodeLensFunc == nil {
-		var (
-			errOut error
-		)
+		var errOut error
 		return errOut
 	}
 	return mock.RefreshCodeLensFunc(ctx)
@@ -349,9 +404,7 @@ func (mock *ClientMock) RefreshDiagnostics(ctx context.Context) error {
 	mock.calls.RefreshDiagnostics = append(mock.calls.RefreshDiagnostics, callInfo)
 	mock.lockRefreshDiagnostics.Unlock()
 	if mock.RefreshDiagnosticsFunc == nil {
-		var (
-			errOut error
-		)
+		var errOut error
 		return errOut
 	}
 	return mock.RefreshDiagnosticsFunc(ctx)
@@ -384,9 +437,7 @@ func (mock *ClientMock) RefreshInlayHints(ctx context.Context) error {
 	mock.calls.RefreshInlayHints = append(mock.calls.RefreshInlayHints, callInfo)
 	mock.lockRefreshInlayHints.Unlock()
 	if mock.RefreshInlayHintsFunc == nil {
-		var (
-			errOut error
-		)
+		var errOut error
 		return errOut
 	}
 	return mock.RefreshInlayHintsFunc(ctx)
@@ -408,6 +459,43 @@ func (mock *ClientMock) RefreshInlayHintsCalls() []struct {
 	return calls
 }
 
+// RegisterContentMapperSelectors calls RegisterContentMapperSelectorsFunc.
+func (mock *ClientMock) RegisterContentMapperSelectors(ctx context.Context, selectors []project.ContentMapperSelector) error {
+	callInfo := struct {
+		Ctx       context.Context
+		Selectors []project.ContentMapperSelector
+	}{
+		Ctx:       ctx,
+		Selectors: selectors,
+	}
+	mock.lockRegisterContentMapperSelectors.Lock()
+	mock.calls.RegisterContentMapperSelectors = append(mock.calls.RegisterContentMapperSelectors, callInfo)
+	mock.lockRegisterContentMapperSelectors.Unlock()
+	if mock.RegisterContentMapperSelectorsFunc == nil {
+		var errOut error
+		return errOut
+	}
+	return mock.RegisterContentMapperSelectorsFunc(ctx, selectors)
+}
+
+// RegisterContentMapperSelectorsCalls gets all the calls that were made to RegisterContentMapperSelectors.
+// Check the length with:
+//
+//	len(mockedClient.RegisterContentMapperSelectorsCalls())
+func (mock *ClientMock) RegisterContentMapperSelectorsCalls() []struct {
+	Ctx       context.Context
+	Selectors []project.ContentMapperSelector
+} {
+	var calls []struct {
+		Ctx       context.Context
+		Selectors []project.ContentMapperSelector
+	}
+	mock.lockRegisterContentMapperSelectors.RLock()
+	calls = mock.calls.RegisterContentMapperSelectors
+	mock.lockRegisterContentMapperSelectors.RUnlock()
+	return calls
+}
+
 // SendTelemetry calls SendTelemetryFunc.
 func (mock *ClientMock) SendTelemetry(ctx context.Context, telemetry lsproto.TelemetryEvent) error {
 	callInfo := struct {
@@ -421,9 +509,7 @@ func (mock *ClientMock) SendTelemetry(ctx context.Context, telemetry lsproto.Tel
 	mock.calls.SendTelemetry = append(mock.calls.SendTelemetry, callInfo)
 	mock.lockSendTelemetry.Unlock()
 	if mock.SendTelemetryFunc == nil {
-		var (
-			errOut error
-		)
+		var errOut error
 		return errOut
 	}
 	return mock.SendTelemetryFunc(ctx, telemetry)
@@ -447,6 +533,38 @@ func (mock *ClientMock) SendTelemetryCalls() []struct {
 	return calls
 }
 
+// SetLocale calls SetLocaleFunc.
+func (mock *ClientMock) SetLocale(localeMoqParam string) {
+	callInfo := struct {
+		LocaleMoqParam string
+	}{
+		LocaleMoqParam: localeMoqParam,
+	}
+	mock.lockSetLocale.Lock()
+	mock.calls.SetLocale = append(mock.calls.SetLocale, callInfo)
+	mock.lockSetLocale.Unlock()
+	if mock.SetLocaleFunc == nil {
+		return
+	}
+	mock.SetLocaleFunc(localeMoqParam)
+}
+
+// SetLocaleCalls gets all the calls that were made to SetLocale.
+// Check the length with:
+//
+//	len(mockedClient.SetLocaleCalls())
+func (mock *ClientMock) SetLocaleCalls() []struct {
+	LocaleMoqParam string
+} {
+	var calls []struct {
+		LocaleMoqParam string
+	}
+	mock.lockSetLocale.RLock()
+	calls = mock.calls.SetLocale
+	mock.lockSetLocale.RUnlock()
+	return calls
+}
+
 // UnwatchFiles calls UnwatchFilesFunc.
 func (mock *ClientMock) UnwatchFiles(ctx context.Context, id project.WatcherID) error {
 	callInfo := struct {
@@ -460,9 +578,7 @@ func (mock *ClientMock) UnwatchFiles(ctx context.Context, id project.WatcherID) 
 	mock.calls.UnwatchFiles = append(mock.calls.UnwatchFiles, callInfo)
 	mock.lockUnwatchFiles.Unlock()
 	if mock.UnwatchFilesFunc == nil {
-		var (
-			errOut error
-		)
+		var errOut error
 		return errOut
 	}
 	return mock.UnwatchFilesFunc(ctx, id)
@@ -501,9 +617,7 @@ func (mock *ClientMock) WatchFiles(ctx context.Context, id project.WatcherID, wa
 	mock.calls.WatchFiles = append(mock.calls.WatchFiles, callInfo)
 	mock.lockWatchFiles.Unlock()
 	if mock.WatchFilesFunc == nil {
-		var (
-			errOut error
-		)
+		var errOut error
 		return errOut
 	}
 	return mock.WatchFilesFunc(ctx, id, watchers)

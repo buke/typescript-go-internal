@@ -1,4 +1,4 @@
-UseCaseSensitiveFileNames: true
+CaseSensitivity: true
 //// [/a/a.ts] *new* 
 export function fnA() {}
 export interface IfaceA {}
@@ -90,7 +90,7 @@ Config File Names::
       "line": 2,
       "character": 38
     },
-    "newName": "?"
+    "newName": "RENAME_PLACEHOLDER"
   }
 }
 

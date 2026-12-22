@@ -17,9 +17,9 @@ export const x = 0;
 // @Filename: /dir/index.ts
 export const x = 0;
 // @Filename: /b.ts
-import * as a from "./[|a|]";
-import * as dir from "./[|dir|]";
-import * as dir2 from "./dir/[|index|]";
+import * as a from "./[|/*a*/a|]";
+import * as dir from "./[|/*dir*/dir|]";
+import * as dir2 from "./dir/[|/*index*/index|]";
 // @Filename: /c.js
 const a = require("./[|a|]");
 `
@@ -45,5 +45,22 @@ const a = require("./[|a|]");
 	f.Configure(t, prefsFalse)
 	f.GoToEachMarker(t, markers, func(marker *fourslash.Marker, index int) {
 		f.VerifyRenameFailed(t, &prefsFalse)
+	})
+}
+
+func TestRenameInfoForImportPathTriggerSpan(t *testing.T) {
+	t.Parallel()
+	defer testutil.RecoverAndFail(t, "Panic on fourslash test")
+	const content = `// @Filename: /library.ts
+export const foo = "bar";
+// @Filename: /index.ts
+export * from "./[|lib/*rename*/rary|]";
+`
+
+	f, done := fourslash.NewFourslash(t, nil /*capabilities*/, content)
+	defer done()
+	f.GoToMarker(t, "rename")
+	f.VerifyRenameRange(t, f.Ranges()[0].LSRange, "library", &lsutil.UserPreferences{
+		AllowRenameOfImportPath: core.TSTrue,
 	})
 }

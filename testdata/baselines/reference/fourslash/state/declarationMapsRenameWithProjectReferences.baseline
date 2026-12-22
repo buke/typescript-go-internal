@@ -1,4 +1,4 @@
-UseCaseSensitiveFileNames: true
+CaseSensitivity: true
 //// [/declarationMapsRenameWithProjectReferences.ts] *new* 
 
 
@@ -138,7 +138,7 @@ Config File Names::
       "line": 2,
       "character": 16
     },
-    "newName": "?"
+    "newName": "RENAME_PLACEHOLDER"
   }
 }
 

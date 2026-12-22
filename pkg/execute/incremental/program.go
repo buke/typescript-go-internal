@@ -4,7 +4,8 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
+	"sync"
+	"time"
 
 	"github.com/buke/typescript-go-internal/v7/pkg/ast"
 	"github.com/buke/typescript-go-internal/v7/pkg/collections"
@@ -33,15 +34,22 @@ type Program struct {
 
 	// Testing data
 	testingData *TestingData
+
+	nestedEmitMu    sync.Mutex
+	nestedEmitNow   func() time.Time
+	nestedEmitDepth int
+	nestedEmitStart time.Time
+	nestedEmitTime  time.Duration
 }
 
 var _ compiler.ProgramLike = (*Program)(nil)
 
-func NewProgram(program *compiler.Program, oldProgram *Program, host Host, testing bool) *Program {
+func NewProgram(program *compiler.Program, oldProgram *Program, host Host, nestedEmitNow func() time.Time, testing bool) *Program {
 	incrementalProgram := &Program{
-		snapshot: programToSnapshot(program, oldProgram, testing),
-		program:  program,
-		host:     host,
+		snapshot:      programToSnapshot(program, oldProgram, testing),
+		program:       program,
+		host:          host,
+		nestedEmitNow: nestedEmitNow,
 	}
 
 	if testing {
@@ -50,21 +58,52 @@ func NewProgram(program *compiler.Program, oldProgram *Program, host Host, testi
 		if oldProgram != nil {
 			incrementalProgram.testingData.OldProgramSemanticDiagnosticsPerFile = &oldProgram.snapshot.semanticDiagnosticsPerFile
 		} else {
-			incrementalProgram.testingData.OldProgramSemanticDiagnosticsPerFile = &collections.SyncMap[tspath.Path, *DiagnosticsOrBuildInfoDiagnosticsWithFileName]{}
+			incrementalProgram.testingData.OldProgramSemanticDiagnosticsPerFile = &collections.SyncMap[tspath.PathKey, *DiagnosticsOrBuildInfoDiagnosticsWithFileName]{}
 		}
-		incrementalProgram.testingData.UpdatedSignatureKinds = make(map[tspath.Path]SignatureUpdateKind)
+		incrementalProgram.testingData.UpdatedSignatureKinds = make(map[tspath.PathKey]SignatureUpdateKind)
 	}
 	return incrementalProgram
 }
 
 type TestingData struct {
-	SemanticDiagnosticsPerFile           *collections.SyncMap[tspath.Path, *DiagnosticsOrBuildInfoDiagnosticsWithFileName]
-	OldProgramSemanticDiagnosticsPerFile *collections.SyncMap[tspath.Path, *DiagnosticsOrBuildInfoDiagnosticsWithFileName]
-	UpdatedSignatureKinds                map[tspath.Path]SignatureUpdateKind
+	SemanticDiagnosticsPerFile           *collections.SyncMap[tspath.PathKey, *DiagnosticsOrBuildInfoDiagnosticsWithFileName]
+	OldProgramSemanticDiagnosticsPerFile *collections.SyncMap[tspath.PathKey, *DiagnosticsOrBuildInfoDiagnosticsWithFileName]
+	UpdatedSignatureKinds                map[tspath.PathKey]SignatureUpdateKind
 }
 
 func (p *Program) GetTestingData() *TestingData {
 	return p.testingData
+}
+
+func (p *Program) beginNestedEmit() func() {
+	p.nestedEmitMu.Lock()
+	now := p.nestedEmitNow
+	if now == nil {
+		p.nestedEmitMu.Unlock()
+		return func() {}
+	}
+	if p.nestedEmitDepth == 0 {
+		p.nestedEmitStart = now()
+	}
+	p.nestedEmitDepth++
+	p.nestedEmitMu.Unlock()
+
+	return func() {
+		p.nestedEmitMu.Lock()
+		defer p.nestedEmitMu.Unlock()
+		p.nestedEmitDepth--
+		if p.nestedEmitDepth == 0 {
+			p.nestedEmitTime += now().Sub(p.nestedEmitStart)
+		}
+	}
+}
+
+func (p *Program) TakeNestedEmitTime() time.Duration {
+	p.nestedEmitMu.Lock()
+	defer p.nestedEmitMu.Unlock()
+	nestedEmitTime := p.nestedEmitTime
+	p.nestedEmitTime = 0
+	return nestedEmitTime
 }
 
 func (p *Program) panicIfNoProgram(method string) {
@@ -78,6 +117,23 @@ func (p *Program) GetProgram() *compiler.Program {
 	return p.program
 }
 
+func (p *Program) ForEachEmittedDeclarationFile(action func(tspath.RootedFilePath, *ast.SourceFile)) {
+	p.panicIfNoProgram("ForEachEmittedDeclarationFile")
+	if p.Options().NoEmit.IsTrue() {
+		return
+	}
+	p.snapshot.emitSignatures.Range(func(path tspath.PathKey, _ *emitSignature) bool {
+		sourceFile := p.program.GetSourceFileByPath(path)
+		if sourceFile != nil && p.program.SourceFileMayBeEmitted(sourceFile, false) {
+			output := outputpaths.GetOutputPathsFor(sourceFile, p.Options(), p.program, outputpaths.ForceEmitPaths{}).DeclarationFilePath()
+			if output != "" {
+				action(output, sourceFile)
+			}
+		}
+		return true
+	})
+}
+
 func (p *Program) HasChangedDtsFile() bool {
 	return p.snapshot.hasChangedDtsFile
 }
@@ -88,7 +144,7 @@ func (p *Program) Options() *core.CompilerOptions {
 }
 
 // CommonSourceDirectory implements compiler.AnyProgram interface.
-func (p *Program) CommonSourceDirectory() string {
+func (p *Program) CommonSourceDirectory() tspath.RootedDirectoryPath {
 	p.panicIfNoProgram("CommonSourceDirectory")
 	return p.program.CommonSourceDirectory()
 }
@@ -100,7 +156,7 @@ func (p *Program) Program() *compiler.Program {
 }
 
 // IsSourceFileDefaultLibrary implements compiler.AnyProgram interface.
-func (p *Program) IsSourceFileDefaultLibrary(path tspath.Path) bool {
+func (p *Program) IsSourceFileDefaultLibrary(path tspath.PathKey) bool {
 	p.panicIfNoProgram("IsSourceFileDefaultLibrary")
 	return p.program.IsSourceFileDefaultLibrary(path)
 }
@@ -112,7 +168,7 @@ func (p *Program) GetSourceFiles() []*ast.SourceFile {
 }
 
 // GetSourceFile implements compiler.AnyProgram interface.
-func (p *Program) GetSourceFile(path string) *ast.SourceFile {
+func (p *Program) GetSourceFile(path tspath.RootedFilePath) *ast.SourceFile {
 	p.panicIfNoProgram("GetSourceFile")
 	return p.program.GetSourceFile(path)
 }
@@ -171,7 +227,7 @@ func (p *Program) GetSemanticDiagnostics(ctx context.Context, file *ast.SourceFi
 }
 
 func (p *Program) getSemanticDiagnosticsOfFile(file *ast.SourceFile) []*ast.Diagnostic {
-	cachedDiagnostics, ok := p.snapshot.semanticDiagnosticsPerFile.Load(file.Path())
+	cachedDiagnostics, ok := p.snapshot.semanticDiagnosticsPerFile.Load(file.PathKey())
 	if !ok {
 		panic("After handling all the affected files, there shouldnt be more changes")
 	}
@@ -185,7 +241,7 @@ func (p *Program) getSemanticDiagnosticsOfFile(file *ast.SourceFile) []*ast.Diag
 func (p *Program) GetDeclarationDiagnostics(ctx context.Context, file *ast.SourceFile) []*ast.Diagnostic {
 	p.panicIfNoProgram("GetDeclarationDiagnostics")
 	result := emitFiles(ctx, p, compiler.EmitOptions{
-		TargetSourceFile: file,
+		TargetSourceFiles: core.SingleElementSlice(file),
 	}, true)
 	if result != nil {
 		return result.Diagnostics
@@ -204,16 +260,20 @@ func (p *Program) Emit(ctx context.Context, options compiler.EmitOptions) *compi
 	p.panicIfNoProgram("Emit")
 
 	var result *compiler.EmitResult
-	if p.snapshot.options.NoEmit.IsTrue() {
-		result = &compiler.EmitResult{EmitSkipped: true}
-	} else {
-		result = compiler.HandleNoEmitOnError(ctx, p, options.TargetSourceFile)
+	if !options.ForceEmit && options.EmitOnly != compiler.EmitOnlyBuilderSignature {
+		var emitBuildInfo func() *compiler.EmitResult
+		if p.Options().NoEmit.IsTrue() {
+			emitBuildInfo = func() *compiler.EmitResult {
+				return p.emitBuildInfo(ctx, options)
+			}
+		}
+		result = compiler.HandleNoEmitOptions(ctx, p, options.TargetSourceFiles, emitBuildInfo)
 		if ctx.Err() != nil {
 			return nil
 		}
 	}
 	if result != nil {
-		if options.TargetSourceFile != nil {
+		if options.TargetSourceFiles != nil || p.Options().NoEmit.IsTrue() {
 			return result
 		}
 
@@ -245,21 +305,21 @@ func (p *Program) collectSemanticDiagnosticsOfAffectedFiles(ctx context.Context,
 
 	var affectedFiles []*ast.SourceFile
 	if file != nil {
-		_, ok := p.snapshot.semanticDiagnosticsPerFile.Load(file.Path())
+		_, ok := p.snapshot.semanticDiagnosticsPerFile.Load(file.PathKey())
 		if ok {
 			return
 		}
 		affectedFiles = []*ast.SourceFile{file}
 	} else {
 		for _, file := range p.program.GetSourceFiles() {
-			if _, ok := p.snapshot.semanticDiagnosticsPerFile.Load(file.Path()); !ok {
+			if _, ok := p.snapshot.semanticDiagnosticsPerFile.Load(file.PathKey()); !ok {
 				affectedFiles = append(affectedFiles, file)
 			}
 		}
 	}
 
 	// Get their diagnostics and cache them
-	diagnosticsPerFile := p.program.GetSemanticDiagnosticsWithoutNoEmitFiltering(ctx, affectedFiles)
+	diagnosticsPerFile := p.program.GetSemanticDiagnosticsForIncremental(ctx, affectedFiles)
 	// commit changes if no err
 	if ctx.Err() != nil {
 		return
@@ -267,7 +327,7 @@ func (p *Program) collectSemanticDiagnosticsOfAffectedFiles(ctx context.Context,
 
 	// Commit changes to snapshot
 	for file, diagnostics := range diagnosticsPerFile {
-		p.snapshot.semanticDiagnosticsPerFile.Store(file.Path(), &DiagnosticsOrBuildInfoDiagnosticsWithFileName{diagnostics: diagnostics})
+		p.snapshot.semanticDiagnosticsPerFile.Store(file.PathKey(), &DiagnosticsOrBuildInfoDiagnosticsWithFileName{diagnostics: diagnostics})
 	}
 	if p.snapshot.semanticDiagnosticsPerFile.Size() == len(p.program.GetSourceFiles()) && p.snapshot.checkPending && !p.snapshot.options.NoCheck.IsTrue() {
 		p.snapshot.checkPending = false
@@ -279,10 +339,10 @@ func (p *Program) emitBuildInfo(ctx context.Context, options compiler.EmitOption
 	if tr := p.program.Tracing(); tr != nil {
 		defer tr.Push(tracing.PhaseEmit, "emitBuildInfo", nil, true)()
 	}
-	buildInfoFileName := outputpaths.GetBuildInfoFileName(p.snapshot.options, tspath.ComparePathsOptions{
-		CurrentDirectory:          p.program.GetCurrentDirectory(),
-		UseCaseSensitiveFileNames: p.program.UseCaseSensitiveFileNames(),
-	})
+	buildInfoFileName := outputpaths.GetBuildInfoFileName(
+		p.snapshot.options,
+		p.program.CaseSensitivity(),
+	)
 	if buildInfoFileName == "" || p.program.IsEmitBlocked(buildInfoFileName) {
 		return nil
 	}
@@ -305,7 +365,15 @@ func (p *Program) emitBuildInfo(ctx context.Context, options compiler.EmitOption
 	if ctx.Err() != nil {
 		return nil
 	}
-	buildInfo := snapshotToBuildInfo(p.snapshot, p.program, buildInfoFileName)
+	buildInfo, err := snapshotToBuildInfo(p.snapshot, p.program, buildInfoFileName)
+	if err != nil {
+		return &compiler.EmitResult{
+			EmitSkipped: true,
+			Diagnostics: []*ast.Diagnostic{
+				compiler.ContentMapperProjectDiagnostic(err),
+			},
+		}
+	}
 	text, err := json.Marshal(buildInfo)
 	if err != nil {
 		panic(fmt.Sprintf("Failed to marshal build info: %v", err))
@@ -328,7 +396,7 @@ func (p *Program) emitBuildInfo(ctx context.Context, options compiler.EmitOption
 	p.snapshot.buildInfoEmitPending.Store(false)
 	return &compiler.EmitResult{
 		EmitSkipped:  false,
-		EmittedFiles: []string{buildInfoFileName},
+		EmittedFiles: []tspath.RootedFilePath{buildInfoFileName},
 	}
 }
 
@@ -337,7 +405,7 @@ func (p *Program) ensureHasErrorsForState(ctx context.Context, program *compiler
 	var hasEmitDiagnostics bool
 	if p.snapshot.canUseIncrementalState() {
 		if slices.ContainsFunc(program.GetSourceFiles(), func(file *ast.SourceFile) bool {
-			if _, ok := p.snapshot.emitDiagnosticsPerFile.Load(file.Path()); ok {
+			if _, ok := p.snapshot.emitDiagnosticsPerFile.Load(file.PathKey()); ok {
 				// emit diagnostics will be encoded in buildInfo;
 				return true
 			}
@@ -382,7 +450,7 @@ func (p *Program) ensureHasErrorsForState(ctx context.Context, program *compiler
 	p.snapshot.hasErrors = core.TSFalse
 	// Check semantic and emit diagnostics first as we dont need to ask program about it
 	if slices.ContainsFunc(p.program.GetSourceFiles(), func(file *ast.SourceFile) bool {
-		semanticDiagnostics, ok := p.snapshot.semanticDiagnosticsPerFile.Load(file.Path())
+		semanticDiagnostics, ok := p.snapshot.semanticDiagnosticsPerFile.Load(file.PathKey())
 		if !ok {
 			// Missing semantic diagnostics in cache will be encoded in incremental buildInfo
 			return p.snapshot.options.IsIncremental()
@@ -400,19 +468,19 @@ func (p *Program) ensureHasErrorsForState(ctx context.Context, program *compiler
 }
 
 func (p *Program) ensurePackageJsonsForState() {
-	config := tspath.GetDirectoryPath(p.program.CommandLine().ConfigName())
+	config := p.program.CommandLine().ConfigName().Directory()
 	if config != "" {
-		p.program.PackageJsonCacheEntries(func(key tspath.Path, value *packagejson.InfoCacheEntry) bool {
+		p.program.PackageJsonCacheEntries(func(key tspath.PathKey, value *packagejson.InfoCacheEntry) bool {
 			if value == nil {
 				return true
 			}
-			packageJson := tspath.CombinePaths(value.PackageDirectory, "package.json")
+			packageJson := value.PackageDirectory.ResolveFile("package.json")
 			if value.Exists() || value.DirectoryExists {
-				packageJson = p.program.Host().FS().Realpath(packageJson)
+				packageJson = tspath.RootedFilePathFromPath(p.program.Host().FS().Realpath(packageJson.AsPath()))
 			}
 			if value.Exists() {
 				p.snapshot.packageJsons = append(p.snapshot.packageJsons, packageJson)
-			} else if strings.Contains(packageJson, "/node_modules/") {
+			} else if packageJson.ContainsLowercaseDirectorySequence("/node_modules/") {
 				p.snapshot.missingPackageJsons = append(p.snapshot.missingPackageJsons, packageJson)
 			}
 			return true
@@ -422,28 +490,28 @@ func (p *Program) ensurePackageJsonsForState() {
 	p.snapshot.missingPackageJsons = normalizePackageJsons(p.snapshot.missingPackageJsons)
 }
 
-func normalizePackageJsons(packageJsons []string) []string {
+func normalizePackageJsons(packageJsons []tspath.RootedFilePath) []tspath.RootedFilePath {
 	if packageJsons == nil {
-		return make([]string, 0)
+		return make([]tspath.RootedFilePath, 0)
 	}
 	slices.Sort(packageJsons)
 	return core.Deduplicate(packageJsons)
 }
 
-func (p *Program) PackageJsonLookupPaths() []string {
-	config := tspath.GetDirectoryPath(p.program.CommandLine().ConfigName())
+func (p *Program) PackageJsonLookupPaths() []tspath.RootedFilePath {
+	config := p.program.CommandLine().ConfigName().Directory()
 	if config == "" {
 		return nil
 	}
 
-	var packageJsons []string
-	p.program.PackageJsonCacheEntries(func(key tspath.Path, value *packagejson.InfoCacheEntry) bool {
+	var packageJsons []tspath.RootedFilePath
+	p.program.PackageJsonCacheEntries(func(key tspath.PathKey, value *packagejson.InfoCacheEntry) bool {
 		if value == nil {
 			return true
 		}
-		packageJson := tspath.CombinePaths(value.PackageDirectory, "package.json")
+		packageJson := value.PackageDirectory.ResolveFile("package.json")
 		if value.Exists() || value.DirectoryExists {
-			packageJson = p.program.Host().FS().Realpath(packageJson)
+			packageJson = tspath.RootedFilePathFromPath(p.program.Host().FS().Realpath(packageJson.AsPath()))
 		}
 		packageJsons = append(packageJsons, packageJson)
 		return true

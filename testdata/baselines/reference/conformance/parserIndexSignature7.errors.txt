@@ -1,0 +1,9 @@
+parserIndexSignature7.ts(2,3): error TS7062: Index signature, which lacks type annotation, implicitly has an 'any' type.
+
+
+==== parserIndexSignature7.ts (1 errors) ====
+    interface I {
+      [a:string]
+      ~~~~~~~~~~
+!!! error TS7062: Index signature, which lacks type annotation, implicitly has an 'any' type.
+    }

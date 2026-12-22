@@ -1,0 +1,23 @@
+package fourslash_test
+
+import (
+	"testing"
+
+	"github.com/buke/typescript-go-internal/v7/pkg/fourslash"
+	"github.com/buke/typescript-go-internal/v7/pkg/testutil"
+)
+
+func TestRenameStringLiteralOk(t *testing.T) {
+	t.Parallel()
+	defer testutil.RecoverAndFail(t, "Panic on fourslash test")
+	const content = `interface Foo {
+    f: '[|foo|]' | 'bar'
+}
+const d: 'foo' = 'foo'
+declare const f: Foo
+f.f = '[|foo|]'
+f.f = ` + "`" + `[|foo|]` + "`" + ``
+	f, done := fourslash.NewFourslash(t, nil /*capabilities*/, content)
+	defer done()
+	f.VerifyBaselineRenameAtRangesWithText(t, nil /*preferences*/, "foo")
+}
