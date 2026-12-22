@@ -1,8 +1,7 @@
 diff --git a/pkg/execute/tsc/help.go b/pkg/execute/tsc/help.go
-index a05464ae3..e69e999c9 100644
 --- a/pkg/execute/tsc/help.go
 +++ b/pkg/execute/tsc/help.go
-@@ -13,7 +13,7 @@ import (
+@@ -13,7 +13,7 @@
  )
  
  func PrintVersion(sys System, locale locale.Locale) {
@@ -11,7 +10,7 @@ index a05464ae3..e69e999c9 100644
  }
  
  func PrintHelp(sys System, locale locale.Locale, commandLine *tsoptions.ParsedCommandLine) {
-@@ -24,6 +24,17 @@ func PrintHelp(sys System, locale locale.Locale, commandLine *tsoptions.ParsedCo
+@@ -24,6 +24,17 @@
  	}
  }
  
@@ -20,7 +19,7 @@ index a05464ae3..e69e999c9 100644
 +// string later written into baselines (see harnessutil.FakeTSVersion), instead of
 +// core.Version() which changes length across releases and shifts spacing.
 +func versionForDisplay(sys System) string {
-+	if v := sys.GetEnvironmentVariable("TS_TEST_VERSION"); v != "" {
++	if v, ok := sys.GetEnvironmentVariable("TS_TEST_VERSION"); ok && v != "" {
 +		return v
 +	}
 +	return core.Version()
@@ -29,7 +28,7 @@ index a05464ae3..e69e999c9 100644
  func getOptionsForHelp(commandLine *tsoptions.ParsedCommandLine) []*tsoptions.CommandLineOption {
  	// Sort our options by their names, (e.g. "--noImplicitAny" comes before "--watch")
  	opts := slices.Clone(tsoptions.OptionsDeclarations)
-@@ -74,7 +85,7 @@ func printEasyHelp(sys System, locale locale.Locale, simpleOptions []*tsoptions.
+@@ -74,7 +85,7 @@
  		output = append(output, "  ", desc.Localize(locale), "\n", "\n")
  	}
  
@@ -38,7 +37,7 @@ index a05464ae3..e69e999c9 100644
  	output = append(output, getHeader(sys, msg)...)
  
  	output = append(output, colors.bold(diagnostics.COMMON_COMMANDS.Localize(locale)), "\n", "\n")
-@@ -109,7 +120,7 @@ func printEasyHelp(sys System, locale locale.Locale, simpleOptions []*tsoptions.
+@@ -109,7 +120,7 @@
  
  func printAllHelp(sys System, locale locale.Locale, options []*tsoptions.CommandLineOption) {
  	var output []string
@@ -47,7 +46,7 @@ index a05464ae3..e69e999c9 100644
  	output = append(output, getHeader(sys, msg)...)
  
  	// ALL COMPILER OPTIONS section
-@@ -134,7 +145,7 @@ func printAllHelp(sys System, locale locale.Locale, options []*tsoptions.Command
+@@ -130,7 +141,7 @@
  
  func PrintBuildHelp(sys System, locale locale.Locale, buildOptions []*tsoptions.CommandLineOption) {
  	var output []string
@@ -57,12 +56,11 @@ index a05464ae3..e69e999c9 100644
  	options := core.Filter(buildOptions, func(option *tsoptions.CommandLineOption) bool {
  		return option != &tsoptions.TscBuildOption
 diff --git a/pkg/execute/tsctests/sys.go b/pkg/execute/tsctests/sys.go
-index a1b4923df..1a493e553 100644
 --- a/pkg/execute/tsctests/sys.go
 +++ b/pkg/execute/tsctests/sys.go
-@@ -132,6 +132,16 @@ func newTestSys(tscInput *tscInput, forIncrementalCorrectness bool) *TestSys {
- 		CurrentDirectory:          cwd,
- 	}, currentWrite)
+@@ -142,6 +142,16 @@
+ 		currentWrite,
+ 	)
  	sys.env = tscInput.env
 +	if sys.env == nil {
 +		sys.env = map[string]string{}
@@ -76,4 +74,4 @@ index a1b4923df..1a493e553 100644
 +	}
  	sys.forIncrementalCorrectness = forIncrementalCorrectness
  	sys.mockWatchBackend = NewMockWatchBackend()
- 	sys.mockWatchBackend.DirectoryExists = sys.fs.FS.DirectoryExists
+ 	sys.mockWatchBackend.DirectoryExists = func(path tspath.RootedDirectoryPath) bool {

@@ -49,7 +49,9 @@ The sync script:
 - Rewrites imports from either `github.com/microsoft/typescript-go/internal` or `github.com/microsoft/TypeScript/tsc/internal` → `<module>/pkg`
 - Normalizes `//go:generate` directives
 - Copies `microsoft/TypeScript/tsc/testdata` → `testdata`
+- Aligns the `go` directive and shared dependency versions with upstream
 - Runs `go mod tidy` pre/post generation
+- For TypeScript 7.1+ tags, keeps generated files committed in the release tag (`npx hereby` runs from the upstream repo root)
 - Runs `scripts/post-sync.sh` to re-apply local harness patches (e.g. stable help-version padding) and refresh version-sensitive baselines
 - Set `SYNC_POST=0` to skip post-sync
 

@@ -3,7 +3,8 @@
 # Kept separate so upstream copies do not wipe local harness stability patches.
 #
 # Current fixes:
-#   1) Re-apply scripts/patches/*.patch (TS_TEST_VERSION help padding)
+#   1) Re-apply scripts/patches/*.patch (TS_TEST_VERSION help padding,
+#      skip JS comparison tests when typescript.js is absent)
 #   2) Refresh version-sensitive tsc help baselines to match FakeTSVersion padding
 set -euo pipefail
 
@@ -30,7 +31,7 @@ apply_patches() {
     echo "Applying $(basename "$patch")..."
     if git apply --check "$patch" >/dev/null 2>&1; then
       git apply "$patch"
-    elif grep -q 'TS_TEST_VERSION' pkg/execute/tsc/help.go 2>/dev/null; then
+    elif git apply --reverse --check "$patch" >/dev/null 2>&1; then
       echo "  already applied; skipping"
     else
       echo "  ERROR: failed to apply $patch" >&2

@@ -1,0 +1,74 @@
+diff --git a/pkg/testutil/jstest/node.go b/pkg/testutil/jstest/node.go
+--- a/pkg/testutil/jstest/node.go
++++ b/pkg/testutil/jstest/node.go
+@@ -34,11 +34,28 @@
+ 
+ // EvalNodeScriptWithTS is like EvalNodeScript, but provides the TypeScript
+ // library to the script as the first argument.
++func typeScriptJSPath() string {
++	candidates := []string{
++		filepath.Join(repo.RootPath(), "node_modules", "typescript", "lib", "typescript.js"),
++		filepath.Join(repo.RootPath(), "..", "node_modules", "typescript", "lib", "typescript.js"),
++	}
++	for _, candidate := range candidates {
++		if _, err := os.Stat(candidate); err == nil {
++			return candidate
++		}
++	}
++	return ""
++}
++
+ func EvalNodeScriptWithTS[T any](t testing.TB, script string, dir string, args ...string) (result T, err error) {
+ 	if dir == "" {
+ 		dir = t.TempDir()
+ 	}
+-	tsSrc := tspath.NormalizePath(filepath.Join(repo.RootPath(), "..", "node_modules/typescript/lib/typescript.js"))
++	tsPath := typeScriptJSPath()
++	if tsPath == "" {
++		return result, fmt.Errorf("TypeScript JS library not found")
++	}
++	tsSrc := tspath.NormalizePath(tsPath)
+ 	if tsSrc[0] == '/' {
+ 		tsSrc = "file://" + tsSrc
+ 	} else {
+@@ -57,6 +74,13 @@
+ 	}
+ }
+ 
++func SkipIfNoTypeScriptJS(t testing.TB) {
++	t.Helper()
++	if typeScriptJSPath() == "" {
++		t.Skip("TypeScript JS library not found")
++	}
++}
++
+ func evalNodeScript[T any](t testing.TB, script string, loader string, dir string, args ...string) (result T, err error) {
+ 	t.Helper()
+ 	exe := getNodeExe(t)
+diff --git a/pkg/astnav/tokens_test.go b/pkg/astnav/tokens_test.go
+--- a/pkg/astnav/tokens_test.go
++++ b/pkg/astnav/tokens_test.go
+@@ -26,6 +26,7 @@
+ func TestGetTokenAtPosition(t *testing.T) {
+ 	t.Parallel()
+ 	jstest.SkipIfNoNodeJS(t)
++	jstest.SkipIfNoTypeScriptJS(t)
+ 
+ 	t.Run("baseline", func(t *testing.T) {
+ 		t.Parallel()
+@@ -113,6 +114,7 @@
+ func TestGetTouchingPropertyName(t *testing.T) {
+ 	t.Parallel()
+ 	jstest.SkipIfNoNodeJS(t)
++	jstest.SkipIfNoTypeScriptJS(t)
+ 
+ 	baselineTokens(
+ 		t,
+@@ -458,6 +460,7 @@
+ func TestFindPrecedingToken(t *testing.T) {
+ 	t.Parallel()
+ 	jstest.SkipIfNoNodeJS(t)
++	jstest.SkipIfNoTypeScriptJS(t)
+ 
+ 	t.Run("baseline", func(t *testing.T) {
+ 		t.Parallel()
