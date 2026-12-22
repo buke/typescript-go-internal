@@ -13,6 +13,9 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Full compiler baselines under -coverpkg=./... regularly take more than Go's
+    # default 10m package timeout after the TypeScript 7.1 testdata sync.
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -28,7 +31,7 @@ jobs:
 
       - name: Go test with coverage
         run: |
-          go test ./... -count=1 -covermode=atomic -coverpkg=./... -coverprofile=coverage.out
+          go test ./... -timeout 30m -count=1 -covermode=atomic -coverpkg=./... -coverprofile=coverage.out
 
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@v7
