@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/buke/typescript-go-internal/v7/pkg/ast"
+	"github.com/buke/typescript-go-internal/v7/pkg/contentmapper"
 	"github.com/buke/typescript-go-internal/v7/pkg/core"
 	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 	"github.com/buke/typescript-go-internal/v7/pkg/vfs"
@@ -13,7 +14,29 @@ import (
 
 type ResolutionHost interface {
 	FS() vfs.FS
-	GetCurrentDirectory() string
+	GetCurrentDirectory() tspath.RootedDirectoryPath
+}
+
+type Resolver interface {
+	BaseDirectory() tspath.RootedDirectoryPath
+	ResolveModuleName(
+		moduleName string,
+		containingFile tspath.RootedFilePath,
+		resolutionMode core.ResolutionMode,
+		redirectedReference ResolvedProjectReference,
+	) (*ResolvedModule, []DiagAndArgs, error)
+	ResolveModuleNameFromDirectory(
+		moduleName string,
+		containingDirectory tspath.RootedDirectoryPath,
+		resolutionMode core.ResolutionMode,
+	) (*ResolvedModule, []DiagAndArgs, error)
+	ResolveTypeReferenceDirective(
+		typeReferenceDirectiveName string,
+		containingFile tspath.RootedFilePath,
+		resolutionMode core.ResolutionMode,
+		redirectedReference ResolvedProjectReference,
+	) (*ResolvedTypeReferenceDirective, []DiagAndArgs)
+	GetResolutionData() *ResolutionData
 }
 
 type ModeAwareCacheKey struct {
@@ -22,8 +45,10 @@ type ModeAwareCacheKey struct {
 }
 
 type ResolvedProjectReference interface {
-	ConfigName() string
+	ConfigName() tspath.RootedFilePath
 	CompilerOptions() *core.CompilerOptions
+	ContentMapperExtensions() []string
+	ContentMapperFileMatcher() *contentmapper.FileMatcher
 }
 
 type NodeResolutionFeatures int32
@@ -63,14 +88,20 @@ func (p *PackageId) PackageName() string {
 }
 
 type ResolvedModule struct {
-	ResolutionDiagnostics    []*ast.Diagnostic
-	ResolvedFileName         string
-	OriginalPath             string
-	Extension                string
-	ResolvedUsingTsExtension bool
-	PackageId                PackageId
-	IsExternalLibraryImport  bool
-	AlternateResult          string
+	ResolutionDiagnostics        []*ast.Diagnostic
+	ResolvedFileName             tspath.RootedFilePath
+	ResolvedPath                 tspath.PathKey
+	OriginalPath                 tspath.RootedFilePath
+	Extension                    string
+	ResolvedUsingTsExtension     bool
+	ResolvedUsingExtraExtensions bool
+	IsExternalLibraryImport      bool
+	IsCustomResolution           bool
+	PackageId                    PackageId
+	AlternateResult              tspath.RootedFilePath
+	// UnclaimedContentMapperFile is a file found during a failed resolution that was skipped
+	// because its content mapper extension is outside every mapper's include.
+	UnclaimedContentMapperFile tspath.RootedFilePath
 }
 
 func (r *ResolvedModule) IsResolved() bool {
@@ -80,8 +111,9 @@ func (r *ResolvedModule) IsResolved() bool {
 type ResolvedTypeReferenceDirective struct {
 	ResolutionDiagnostics   []*ast.Diagnostic
 	Primary                 bool
-	ResolvedFileName        string
-	OriginalPath            string
+	ResolvedFileName        tspath.RootedFilePath
+	ResolvedPath            tspath.PathKey
+	OriginalPath            tspath.RootedFilePath
 	PackageId               PackageId
 	IsExternalLibraryImport bool
 }

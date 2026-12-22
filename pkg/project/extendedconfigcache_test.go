@@ -7,11 +7,11 @@ import (
 
 	"github.com/buke/typescript-go-internal/v7/pkg/bundled"
 	"github.com/buke/typescript-go-internal/v7/pkg/diagnostics"
+	"github.com/buke/typescript-go-internal/v7/pkg/locale"
 	"github.com/buke/typescript-go-internal/v7/pkg/lsp/lsproto"
 	"github.com/buke/typescript-go-internal/v7/pkg/project/logging"
 	"github.com/buke/typescript-go-internal/v7/pkg/tsoptions"
 	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
-	"github.com/buke/typescript-go-internal/v7/pkg/vfs"
 	"github.com/buke/typescript-go-internal/v7/pkg/vfs/vfstest"
 	"gotest.tools/v3/assert"
 )
@@ -23,6 +23,10 @@ func (noopClient) WatchFiles(ctx context.Context, id WatcherID, watchers []*lspr
 }
 
 func (noopClient) UnwatchFiles(ctx context.Context, id WatcherID) error { return nil }
+
+func (noopClient) RegisterContentMapperSelectors(ctx context.Context, selectors []ContentMapperSelector) error {
+	return nil
+}
 
 func (noopClient) RefreshDiagnostics(ctx context.Context) error { return nil }
 
@@ -44,6 +48,10 @@ func (noopClient) SendTelemetry(ctx context.Context, telemetry lsproto.Telemetry
 
 func (noopClient) IsActive() bool { return true }
 
+func (noopClient) GetLocale() locale.Locale { return locale.Default }
+
+func (noopClient) SetLocale(locale string) {}
+
 // TestExtendedConfigCacheOwnership tests the invariant that each ExtendedSourceFile
 // of a config in the ConfigFileRegistry is owned exactly once per snapshot that
 // references it, and released exactly once when that snapshot is removed.
@@ -55,7 +63,7 @@ func TestExtendedConfigCacheOwnership(t *testing.T) {
 	}
 
 	setup := func(files map[string]any) *Session {
-		fsFromMap := vfstest.FromMap(files, false /*useCaseSensitiveFileNames*/)
+		fsFromMap := vfstest.FromMap(files, tspath.CaseInsensitive /*caseSensitivity*/)
 		fs := bundled.WrapFS(fsFromMap)
 		session := NewSession(&SessionInit{
 			BackgroundCtx: context.Background(),
@@ -89,7 +97,7 @@ func TestExtendedConfigCacheOwnership(t *testing.T) {
 		openUntitled(session)
 	}
 
-	ownerCount := func(session *Session, path tspath.Path) int {
+	ownerCount := func(session *Session, path tspath.PathKey) int {
 		entry, ok := session.extendedConfigCache.entries.Load(path)
 		if !ok {
 			return 0
@@ -99,19 +107,19 @@ func TestExtendedConfigCacheOwnership(t *testing.T) {
 
 	assertNoEntry := func(t *testing.T, session *Session, fileName string) {
 		t.Helper()
-		path := session.toPath(fileName)
+		path := session.fs.CaseSensitivity().PathKey(tspath.RootedPath(tspath.RootedFilePathFromNormalized(fileName)))
 		_, ok := session.extendedConfigCache.entries.Load(path)
 		assert.Equal(t, ok, false)
 	}
 
-	expectedExtendedOwnerCounts := func(session *Session, snapshot *Snapshot) map[tspath.Path]int {
-		result := make(map[tspath.Path]int)
+	expectedExtendedOwnerCounts := func(session *Session, snapshot *Snapshot) map[tspath.PathKey]int {
+		result := make(map[tspath.PathKey]int)
 		for _, cfg := range snapshot.ConfigFileRegistry.configs {
 			if cfg.commandLine == nil || cfg.commandLine.ConfigFile == nil {
 				continue
 			}
 			for _, file := range cfg.commandLine.ExtendedSourceFiles() {
-				result[session.toPath(file)]++
+				result[session.fs.CaseSensitivity().PathKey(tspath.RootedPath(file))]++
 			}
 		}
 		return result
@@ -192,19 +200,17 @@ func TestExtendedConfigCacheOwnership(t *testing.T) {
 		// This test intentionally bypasses the project system's ExtendedConfigCache so we can
 		// observe how ExtendedSourceFiles behaves when the same underlying file is referenced
 		// with different casing on a case-insensitive FS.
-		fsFromMap := vfstest.FromMap(files, false /*useCaseSensitiveFileNames*/)
+		fsFromMap := vfstest.FromMap(files, tspath.CaseInsensitive /*caseSensitivity*/)
 		fs := bundled.WrapFS(fsFromMap)
 
-		// Minimal ParseConfigHost implementation.
-		h := &testParseConfigHost{fs: fs, cwd: "/"}
-		cmd, diags := tsoptions.GetParsedCommandLineOfConfigFile("/project/tsconfig.json", nil, nil, h, nil /*extendedConfigCache*/)
+		cmd, diags := tsoptions.GetParsedCommandLineOfConfigFile("/project/tsconfig.json", nil, nil, tsoptions.NewDefaultParseConfigHost(fs), nil /*extendedConfigCache*/)
 		assert.Equal(t, len(diags), 0)
 		assert.Assert(t, cmd != nil)
 
 		extended := cmd.ExtendedSourceFiles()
 		assert.Equal(t, len(extended), 2)
-		assert.Equal(t, extended[0], "/project/Shared.json")
-		assert.Equal(t, extended[1], "/project/shared.json")
+		assert.Equal(t, extended[0], tspath.RootedFilePath("/project/Shared.json"))
+		assert.Equal(t, extended[1], tspath.RootedFilePath("/project/shared.json"))
 	})
 
 	t.Run("project system dedupes case-only extends via cache", func(t *testing.T) {
@@ -228,7 +234,7 @@ func TestExtendedConfigCacheOwnership(t *testing.T) {
 		assert.Assert(t, config != nil)
 		extended := config.ExtendedSourceFiles()
 		assert.Equal(t, len(extended), 1)
-		assert.Equal(t, session.toPath(extended[0]), session.toPath("/project/shared.json"))
+		assert.Equal(t, session.fs.CaseSensitivity().PathKey(tspath.RootedPath(extended[0])), session.fs.CaseSensitivity().PathKey(tspath.RootedPath(tspath.RootedFilePath("/project/shared.json"))))
 	})
 
 	t.Run("transitive extended config ownership with new project", func(t *testing.T) {
@@ -303,12 +309,3 @@ func TestExtendedConfigCacheOwnership(t *testing.T) {
 		assert.NilError(t, err)
 	})
 }
-
-type testParseConfigHost struct {
-	fs  vfs.FS
-	cwd string
-}
-
-func (h *testParseConfigHost) FS() vfs.FS { return h.fs }
-
-func (h *testParseConfigHost) GetCurrentDirectory() string { return h.cwd }

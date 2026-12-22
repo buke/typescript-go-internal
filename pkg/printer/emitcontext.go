@@ -3,7 +3,6 @@ package printer
 import (
 	"maps"
 	"slices"
-	"sync"
 	"sync/atomic"
 
 	"github.com/buke/typescript-go-internal/v7/pkg/ast"
@@ -20,6 +19,7 @@ type EmitContext struct {
 	textSource    map[*ast.StringLiteralNode]*ast.Node
 	original      map[*ast.Node]*ast.Node
 	emitNodes     core.LinkStore[*ast.Node, emitNode]
+	display       map[*ast.Node]*ast.NodeList
 	assignedName  map[*ast.Node]*ast.Expression
 	classThis     map[*ast.Node]*ast.IdentifierNode
 	varScopeStack core.Stack[*varScope]
@@ -46,26 +46,6 @@ func NewEmitContext() *EmitContext {
 	c := &EmitContext{}
 	c.Factory = NewNodeFactory(c)
 	return c
-}
-
-var emitContextPool = sync.Pool{
-	New: func() any {
-		return NewEmitContext()
-	},
-}
-
-func GetEmitContext() (*EmitContext, func()) {
-	c := emitContextPool.Get().(*EmitContext)
-	return c, func() {
-		c.Reset()
-		emitContextPool.Put(c)
-	}
-}
-
-func (c *EmitContext) Reset() {
-	*c = EmitContext{
-		Factory: c.Factory,
-	}
 }
 
 func (c *EmitContext) onCreate(node *ast.Node) {
@@ -466,6 +446,9 @@ func (c *EmitContext) SetOriginalEx(node *ast.Node, original *ast.Node, allowOve
 		if emitNode := c.emitNodes.TryGet(original); emitNode != nil {
 			c.emitNodes.Get(node).copyFrom(emitNode)
 		}
+		if typeArguments, ok := c.display[original]; ok {
+			c.display[node] = typeArguments
+		}
 	} else if !allowOverwrite && existing != original {
 		panic("Original node already set.")
 	} else if allowOverwrite {
@@ -506,6 +489,14 @@ func (c *EmitContext) ParseNode(node *ast.Node) *ast.Node {
 	return nil
 }
 
+func (c *EmitContext) IsFileLevelUniqueName(sourceFile *ast.SourceFile, name string, hasGlobalName func(string) bool) bool {
+	if hasGlobalName != nil && hasGlobalName(name) {
+		return false
+	}
+	sourceFile = c.MostOriginal(sourceFile.AsNode()).AsSourceFile()
+	return !sourceFile.HasIdentifier(name)
+}
+
 //
 // Emit-related Data
 //
@@ -516,6 +507,17 @@ const (
 	hasCommentRange emitNodeFlags = 1 << iota
 	hasSourceMapRange
 )
+
+type SnippetKind int
+
+const (
+	SnippetKindTabStop SnippetKind = iota
+)
+
+type SnippetElement struct {
+	Kind  SnippetKind
+	Order int
+}
 
 type SynthesizedComment struct {
 	Kind               ast.Kind
@@ -536,6 +538,7 @@ type emitNode struct {
 	leadingComments           []SynthesizedComment
 	trailingComments          []SynthesizedComment
 	typeNode                  *ast.TypeNode
+	snippetElement            *SnippetElement
 }
 
 // NOTE: This method is not guaranteed to be thread-safe
@@ -547,6 +550,32 @@ func (e *emitNode) copyFrom(source *emitNode) {
 	e.tokenSourceMapRanges = maps.Clone(source.tokenSourceMapRanges)
 	e.helpers = slices.Clone(source.helpers)
 	e.externalHelpersModuleName = source.externalHelpersModuleName
+	if source.snippetElement != nil {
+		snippetElement := *source.snippetElement
+		e.snippetElement = &snippetElement
+	}
+}
+
+// DisplayTypeArguments returns type arguments shown with node: after an
+// identifier in an entity name or property access, as in C<string>.x, or in
+// place of a signature's type parameters, as in <string>(value: string). They
+// may include type parameter declarations, as in
+// C<out T extends string = "a">.prototype.
+func (c *EmitContext) DisplayTypeArguments(node *ast.Node) *ast.NodeList {
+	return c.display[node]
+}
+
+func (c *EmitContext) SetDisplayTypeArguments(node *ast.Node, typeArguments *ast.NodeList) {
+	if c.display == nil {
+		c.display = make(map[*ast.Node]*ast.NodeList)
+	}
+	c.display[node] = typeArguments
+}
+
+// ClearDisplayTypeArguments removes all display type arguments, so they are
+// not retained once their nodes have been printed.
+func (c *EmitContext) ClearDisplayTypeArguments() {
+	clear(c.display)
 }
 
 func (c *EmitContext) EmitFlags(node *ast.Node) EmitFlags {
@@ -562,6 +591,17 @@ func (c *EmitContext) SetEmitFlags(node *ast.Node, flags EmitFlags) {
 
 func (c *EmitContext) AddEmitFlags(node *ast.Node, flags EmitFlags) {
 	c.emitNodes.Get(node).emitFlags |= flags
+}
+
+func (c *EmitContext) SnippetElement(node *ast.Node) *SnippetElement {
+	if emitNode := c.emitNodes.TryGet(node); emitNode != nil {
+		return emitNode.snippetElement
+	}
+	return nil
+}
+
+func (c *EmitContext) SetSnippetElement(node *ast.Node, snippetElement SnippetElement) {
+	c.emitNodes.Get(node).snippetElement = &snippetElement
 }
 
 // Gets the range to use for a node when emitting comments.
@@ -892,6 +932,19 @@ func (c *EmitContext) AddInitializationStatement(node *ast.Node) {
 	scope.initializationStatements = append(scope.initializationStatements, node)
 }
 
+func (c *EmitContext) ConvertToFunctionBlock(node *ast.Node, multiLine bool) *ast.Node {
+	if ast.IsBlock(node) {
+		return node
+	}
+	returnStatement := c.Factory.NewReturnStatement(node)
+	returnStatement.Loc = node.Loc
+	statements := c.Factory.NewNodeList([]*ast.Node{returnStatement})
+	statements.Loc = node.Loc
+	block := c.Factory.NewBlock(statements, multiLine)
+	block.Loc = node.Loc
+	return block
+}
+
 func (c *EmitContext) VisitFunctionBody(node *ast.BlockOrExpression, visitor *ast.NodeVisitor) *ast.BlockOrExpression {
 	// !!! c.resumeVariableEnvironment()
 	updated := visitor.VisitNode(node)
@@ -905,8 +958,13 @@ func (c *EmitContext) VisitFunctionBody(node *ast.BlockOrExpression, visitor *as
 	}
 
 	if !ast.IsBlock(updated) {
-		statements := c.MergeEnvironment([]*ast.Statement{c.Factory.NewReturnStatement(updated)}, declarations)
-		return c.Factory.NewBlock(c.Factory.NewNodeList(statements), false /*multiLine*/)
+		c.AddEmitFlags(updated, EFNoComments)
+		block := c.ConvertToFunctionBlock(updated, false /*multiLine*/)
+		return c.Factory.UpdateBlock(
+			block.AsBlock(),
+			c.MergeEnvironmentList(block.StatementList(), declarations),
+			block.AsBlock().MultiLine,
+		)
 	}
 
 	return c.Factory.UpdateBlock(

@@ -1,6 +1,7 @@
 package ls
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -17,18 +18,37 @@ import (
 	"github.com/buke/typescript-go-internal/v7/pkg/lsp/lsproto"
 	"github.com/buke/typescript-go-internal/v7/pkg/printer"
 	"github.com/buke/typescript-go-internal/v7/pkg/scanner"
+	"github.com/buke/typescript-go-internal/v7/pkg/spanmap"
 	"github.com/buke/typescript-go-internal/v7/pkg/stringutil"
 	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 )
 
 func (l *LanguageService) ProvideDocumentSymbols(ctx context.Context, documentURI lsproto.DocumentUri) (lsproto.DocumentSymbolResponse, error) {
 	_, file := l.getProgramAndFile(documentURI)
+	projections := append([]*ast.SourceFile{file}, file.SupplementalSourceFiles()...)
+	var symbols []*lsproto.DocumentSymbol
+	var seen collections.Set[struct {
+		name string
+		kind lsproto.SymbolKind
+		rng  lsproto.Range
+	}]
+	for _, projection := range projections {
+		for _, symbol := range l.getDocumentSymbolsForChildren(ctx, projection.AsNode(), projection) {
+			key := struct {
+				name string
+				kind lsproto.SymbolKind
+				rng  lsproto.Range
+			}{symbol.Name, symbol.Kind, symbol.Range}
+			if seen.AddIfAbsent(key) {
+				symbols = append(symbols, symbol)
+			}
+		}
+	}
 	if lsproto.GetClientCapabilities(ctx).TextDocument.DocumentSymbol.HierarchicalDocumentSymbolSupport {
-		symbols := l.getDocumentSymbolsForChildren(ctx, file.AsNode(), file)
 		return lsproto.SymbolInformationsOrDocumentSymbolsOrNull{DocumentSymbols: &symbols}, nil
 	}
 	// Client doesn't support hierarchical document symbols, return flat SymbolInformation array
-	symbolInfos := l.getDocumentSymbolInformations(ctx, file, documentURI)
+	symbolInfos := flattenDocumentSymbols(symbols, documentURI)
 	symbolInfoPtrs := make([]*lsproto.SymbolInformation, len(symbolInfos))
 	for i := range symbolInfos {
 		symbolInfoPtrs[i] = &symbolInfos[i]
@@ -40,7 +60,10 @@ func (l *LanguageService) ProvideDocumentSymbols(ctx context.Context, documentUR
 func (l *LanguageService) getDocumentSymbolInformations(ctx context.Context, file *ast.SourceFile, documentURI lsproto.DocumentUri) []lsproto.SymbolInformation {
 	// First get hierarchical symbols
 	docSymbols := l.getDocumentSymbolsForChildren(ctx, file.AsNode(), file)
+	return flattenDocumentSymbols(docSymbols, documentURI)
+}
 
+func flattenDocumentSymbols(docSymbols []*lsproto.DocumentSymbol, documentURI lsproto.DocumentUri) []lsproto.SymbolInformation {
 	// Flatten the hierarchy
 	var result []lsproto.SymbolInformation
 	var flatten func(symbols []*lsproto.DocumentSymbol, containerName *string)
@@ -137,6 +160,9 @@ func (l *LanguageService) getDocumentSymbolsForChildren(ctx context.Context, nod
 					}
 				}
 			}
+		}
+		if node.Parent.Kind == ast.KindSourceFile && ast.IsImportOrImportEqualsDeclaration(node) {
+			return false
 		}
 		switch node.Kind {
 		case ast.KindClassDeclaration, ast.KindClassExpression, ast.KindInterfaceDeclaration, ast.KindEnumDeclaration:
@@ -307,14 +333,16 @@ func (l *LanguageService) newDocumentSymbol(node *ast.Node, name *ast.Node, chil
 	}
 	result.Name = text
 	result.Kind = getSymbolKindFromNode(node)
-	result.Range = lsproto.Range{
-		Start: l.converters.PositionToLineAndCharacter(file, core.TextPos(nodeStartPos)),
-		End:   l.converters.PositionToLineAndCharacter(file, core.TextPos(node.End())),
+	selectionRange, selectionFidelity := l.converters.ToLSPRangeForFeature(file, core.NewTextRange(nameStartPos, nameEndPos), spanmap.FeatureDocumentSymbols)
+	if !selectionFidelity.IsSingleSegment() {
+		return nil
 	}
-	result.SelectionRange = lsproto.Range{
-		Start: l.converters.PositionToLineAndCharacter(file, core.TextPos(nameStartPos)),
-		End:   l.converters.PositionToLineAndCharacter(file, core.TextPos(nameEndPos)),
+	symbolRange, rangeFidelity := l.converters.ToLSPRangeForFeature(file, core.NewTextRange(nodeStartPos, node.End()), spanmap.FeatureDocumentSymbols)
+	if rangeFidelity.IsNone() {
+		symbolRange = selectionRange
 	}
+	result.Range = symbolRange
+	result.SelectionRange = selectionRange
 	if children == nil {
 		children = []*lsproto.DocumentSymbol{}
 	}
@@ -357,8 +385,8 @@ func mergeExpandos(symbols []*lsproto.DocumentSymbol) []*lsproto.DocumentSymbol 
 		// Merge expandos.
 		if symbol.Kind == lsproto.SymbolKindProperty {
 			symbolsWithSameName := nameToExpandoTargetIndex.Get(symbol.Name)
-			for j := len(symbolsWithSameName) - 1; j >= 0; j-- {
-				targetIndex := symbolsWithSameName[j]
+			for _, targetIndex := range slices.Backward(symbolsWithSameName) {
+
 				targetSymbol := symbols[targetIndex]
 				mergeChildren(targetSymbol, symbol)
 				// Mark this symbol as merged.
@@ -528,12 +556,12 @@ func ProvideWorkspaceSymbols(
 ) (lsproto.WorkspaceSymbolResponse, error) {
 	excludeLibrarySymbols := preferences.ExcludeLibrarySymbolsInNavTo.IsTrue()
 	// Obtain set of non-declaration source files from all active programs.
-	sourceFiles := map[tspath.Path]*ast.SourceFile{}
+	sourceFiles := map[tspath.PathKey]*ast.SourceFile{}
 	for _, program := range programs {
 		for _, sourceFile := range program.SourceFiles() {
 			if (program.HasTSFile() || !sourceFile.IsDeclarationFile) &&
 				!shouldExcludeFile(sourceFile, program, excludeLibrarySymbols) {
-				sourceFiles[sourceFile.Path()] = sourceFile
+				sourceFiles[sourceFile.PathKey()] = sourceFile
 			}
 		}
 	}
@@ -556,8 +584,8 @@ func ProvideWorkspaceSymbols(
 	// Sort the DeclarationInfos and return the top 256 matches.
 	slices.SortFunc(infos, compareDeclarationInfos)
 	count := min(len(infos), 256)
-	symbols := make([]*lsproto.SymbolInformation, count)
-	for i, info := range infos[0:count] {
+	symbols := make([]*lsproto.SymbolInformation, 0, count)
+	for _, info := range infos[0:count] {
 		node := info.declaration
 		sourceFile := ast.GetSourceFileOfNode(node)
 		container := getContainerNode(info.declaration)
@@ -572,12 +600,17 @@ func ProvideWorkspaceSymbols(
 		nameNode := ast.GetNameOfDeclaration(node)
 		nameStart := astnav.GetStartOfNode(nameNode, sourceFile, false /*includeJsDoc*/)
 		nameRange := core.NewTextRange(nameStart, nameNode.End())
+		location, fidelity := converters.ToLSPLocationForFeature(sourceFile, nameRange, spanmap.FeatureDocumentSymbols)
+		if !fidelity.IsSingleSegment() {
+			// The name has no counterpart in the original text, so there is nothing to navigate to.
+			continue
+		}
 		var symbol lsproto.SymbolInformation
 		symbol.Name = info.name
 		symbol.Kind = getSymbolKindFromNode(info.declaration)
-		symbol.Location = converters.ToLSPLocation(sourceFile, nameRange)
+		symbol.Location = location
 		symbol.ContainerName = containerName
-		symbols[i] = &symbol
+		symbols = append(symbols, &symbol)
 	}
 
 	return lsproto.SymbolInformationsOrWorkspaceSymbolsOrNull{SymbolInformations: &symbols}, nil
@@ -587,8 +620,8 @@ func shouldExcludeFile(file *ast.SourceFile, program *compiler.Program, excludeL
 	return excludeLibrarySymbols && (isInsideNodeModules(file.FileName()) || program.IsLibFile(file))
 }
 
-func isInsideNodeModules(fileName string) bool {
-	return strings.Contains(fileName, "/node_modules/")
+func isInsideNodeModules(fileName tspath.RootedFilePath) bool {
+	return fileName.ContainsLowercaseDirectorySequence("/node_modules/")
 }
 
 // Return a score for matching `s` against `pattern`. In order to match, `s` must contain each of the characters in
@@ -630,7 +663,7 @@ func compareDeclarationInfos(d1, d2 DeclarationInfo) int {
 	s1 := ast.GetSourceFileOfNode(d1.declaration)
 	s2 := ast.GetSourceFileOfNode(d2.declaration)
 	if s1 != s2 {
-		return strings.Compare(string(s1.Path()), string(s2.Path()))
+		return cmp.Compare(s1.PathKey(), s2.PathKey())
 	}
 	return d1.declaration.Pos() - d2.declaration.Pos()
 }

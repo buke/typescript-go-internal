@@ -11,6 +11,7 @@ import (
 	"github.com/buke/typescript-go-internal/v7/pkg/collections"
 	"github.com/buke/typescript-go-internal/v7/pkg/compiler"
 	"github.com/buke/typescript-go-internal/v7/pkg/diagnostics"
+	"github.com/buke/typescript-go-internal/v7/pkg/execute/incremental"
 	"github.com/buke/typescript-go-internal/v7/pkg/locale"
 	"github.com/buke/typescript-go-internal/v7/pkg/tracing"
 	"github.com/buke/typescript-go-internal/v7/pkg/tsoptions"
@@ -38,13 +39,13 @@ type EmitInput struct {
 	WriteFile          compiler.WriteFile
 	CompileTimes       *CompileTimes
 	Testing            CommandLineTesting
-	TestingMTimesCache *collections.SyncMap[tspath.Path, time.Time]
+	TestingMTimesCache *collections.SyncMap[tspath.PathKey, time.Time]
 	Tracing            *tracing.Tracing
 }
 
-func EmitAndReportStatistics(input EmitInput) (CompileAndEmitResult, *Statistics) {
+func EmitAndReportStatistics(ctx context.Context, input EmitInput) (CompileAndEmitResult, *Statistics) {
 	var statistics *Statistics
-	result := EmitFilesAndReportErrors(input)
+	result := EmitFilesAndReportErrors(ctx, input)
 	if result.Status != ExitStatusSuccess {
 		// compile exited early
 		return result, nil
@@ -55,10 +56,19 @@ func EmitAndReportStatistics(input EmitInput) (CompileAndEmitResult, *Statistics
 		var memStats runtime.MemStats
 		// GC must be called twice to allow things to settle.
 		runtime.GC()
+		if ctx.Err() != nil {
+			return cancelledCompilation(input.CompileTimes), nil
+		}
 		runtime.GC()
+		if ctx.Err() != nil {
+			return cancelledCompilation(input.CompileTimes), nil
+		}
 		runtime.ReadMemStats(&memStats)
 
 		statistics = statisticsFromProgram(input, &memStats)
+		if ctx.Err() != nil {
+			return cancelledCompilation(input.CompileTimes), nil
+		}
 		statistics.Report(input.Writer, input.Testing)
 	}
 
@@ -70,9 +80,19 @@ func EmitAndReportStatistics(input EmitInput) (CompileAndEmitResult, *Statistics
 	return result, statistics
 }
 
-func EmitFilesAndReportErrors(input EmitInput) (result CompileAndEmitResult) {
+func cancelledCompilation(times *CompileTimes) CompileAndEmitResult {
+	return CompileAndEmitResult{
+		Status:     ExitStatusCancelled,
+		EmitResult: &compiler.EmitResult{EmitSkipped: true},
+		times:      times,
+	}
+}
+
+func EmitFilesAndReportErrors(ctx context.Context, input EmitInput) (result CompileAndEmitResult) {
 	result.times = input.CompileTimes
-	ctx := context.Background()
+	if ctx.Err() != nil {
+		return cancelledCompilation(input.CompileTimes)
+	}
 
 	allDiagnostics := compiler.GetDiagnosticsOfAnyProgram(
 		ctx,
@@ -98,9 +118,21 @@ func EmitFilesAndReportErrors(input EmitInput) (result CompileAndEmitResult) {
 			checkStart := input.Sys.Now()
 			diags := input.ProgramLike.GetSemanticDiagnostics(ctx, file)
 			result.times.checkTime = input.Sys.Now().Sub(checkStart)
+			if program, ok := input.ProgramLike.(*incremental.Program); ok {
+				nestedEmitTime := program.TakeNestedEmitTime()
+				if nestedEmitTime > result.times.checkTime {
+					result.times.checkTime = 0
+				} else {
+					result.times.checkTime -= nestedEmitTime
+				}
+				result.times.emitTime += nestedEmitTime
+			}
 			return diags
 		},
 	)
+	if ctx.Err() != nil {
+		return cancelledCompilation(input.CompileTimes)
+	}
 
 	emitResult := &compiler.EmitResult{EmitSkipped: true, Diagnostics: []*ast.Diagnostic{}}
 	if !input.ProgramLike.Options().ListFilesOnly.IsTrue() {
@@ -108,7 +140,10 @@ func EmitFilesAndReportErrors(input EmitInput) (result CompileAndEmitResult) {
 		emitResult = input.ProgramLike.Emit(ctx, compiler.EmitOptions{
 			WriteFile: input.WriteFile,
 		})
-		result.times.emitTime = input.Sys.Now().Sub(emitStart)
+		result.times.emitTime += input.Sys.Now().Sub(emitStart)
+	}
+	if ctx.Err() != nil {
+		return cancelledCompilation(input.CompileTimes)
 	}
 	if emitResult != nil {
 		allDiagnostics = append(allDiagnostics, emitResult.Diagnostics...)
@@ -119,10 +154,19 @@ func EmitFilesAndReportErrors(input EmitInput) (result CompileAndEmitResult) {
 
 	allDiagnostics = compiler.SortAndDeduplicateDiagnostics(allDiagnostics)
 	for _, diagnostic := range allDiagnostics {
+		if ctx.Err() != nil {
+			return cancelledCompilation(input.CompileTimes)
+		}
 		input.ReportDiagnostic(diagnostic)
 	}
+	if ctx.Err() != nil {
+		return cancelledCompilation(input.CompileTimes)
+	}
 
-	listFiles(input, emitResult)
+	listFiles(ctx, input, emitResult)
+	if ctx.Err() != nil {
+		return cancelledCompilation(input.CompileTimes)
+	}
 
 	input.ReportErrorSummary(allDiagnostics)
 	result.Diagnostics = allDiagnostics
@@ -131,7 +175,7 @@ func EmitFilesAndReportErrors(input EmitInput) (result CompileAndEmitResult) {
 	return result
 }
 
-func listFiles(input EmitInput, emitResult *compiler.EmitResult) {
+func listFiles(ctx context.Context, input EmitInput, emitResult *compiler.EmitResult) {
 	if input.Testing != nil {
 		input.Testing.OnListFilesStart(input.Writer)
 		defer input.Testing.OnListFilesEnd(input.Writer)
@@ -139,13 +183,19 @@ func listFiles(input EmitInput, emitResult *compiler.EmitResult) {
 	options := input.Program.Options()
 	if options.ListEmittedFiles.IsTrue() {
 		for _, file := range emitResult.EmittedFiles {
-			fmt.Fprintln(input.Writer, "TSFILE:", tspath.GetNormalizedAbsolutePath(file, input.Program.GetCurrentDirectory()))
+			if ctx.Err() != nil {
+				return
+			}
+			fmt.Fprintln(input.Writer, "TSFILE:", file.AsString())
 		}
 	}
 	if options.ExplainFiles.IsTrue() {
-		input.Program.ExplainFiles(input.Writer, input.Config.Locale())
+		input.Program.ExplainFiles(ctx, input.Writer, input.Config.Locale(), input.Sys.GetCurrentDirectory())
 	} else if options.ListFiles.IsTrue() || options.ListFilesOnly.IsTrue() {
 		for _, file := range input.Program.GetSourceFiles() {
+			if ctx.Err() != nil {
+				return
+			}
 			fmt.Fprintln(input.Writer, file.FileName())
 		}
 	}

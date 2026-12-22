@@ -36,11 +36,21 @@ func ApplyDebugStackLimit() {
 func Filter[T any](slice []T, f func(T) bool) []T {
 	for i, value := range slice {
 		if !f(value) {
-			result := slices.Clone(slice[:i])
-			for i++; i < len(slice); i++ {
-				value = slice[i]
-				if f(value) {
-					result = append(result, value)
+			// Find the next kept element so the result can be sized to an upper bound
+			// up front, and nothing is allocated if no elements are kept.
+			j := i + 1
+			for j < len(slice) && !f(slice[j]) {
+				j++
+			}
+			result := make([]T, i, i+len(slice)-j)
+			copy(result, slice[:i])
+			if j < len(slice) {
+				result = append(result, slice[j])
+				for j++; j < len(slice); j++ {
+					value = slice[j]
+					if f(value) {
+						result = append(result, value)
+					}
 				}
 			}
 			return result
@@ -64,11 +74,19 @@ func FilterSeq[T any](slice []T, f func(T) bool) iter.Seq[T] {
 func FilterIndex[T any](slice []T, f func(T, int, []T) bool) []T {
 	for i, value := range slice {
 		if !f(value, i, slice) {
-			result := slices.Clone(slice[:i])
-			for i++; i < len(slice); i++ {
-				value = slice[i]
-				if f(value, i, slice) {
-					result = append(result, value)
+			j := i + 1
+			for j < len(slice) && !f(slice[j], j, slice) {
+				j++
+			}
+			result := make([]T, i, i+len(slice)-j)
+			copy(result, slice[:i])
+			if j < len(slice) {
+				result = append(result, slice[j])
+				for j++; j < len(slice); j++ {
+					value = slice[j]
+					if f(value, j, slice) {
+						result = append(result, value)
+					}
 				}
 			}
 			return result
@@ -226,8 +244,7 @@ func Find[T any](slice []T, f func(T) bool) T {
 }
 
 func FindLast[T any](slice []T, f func(T) bool) T {
-	for i := len(slice) - 1; i >= 0; i-- {
-		value := slice[i]
+	for _, value := range slices.Backward(slice) {
 		if f(value) {
 			return value
 		}
@@ -245,8 +262,7 @@ func FindIndex[T any](slice []T, f func(T) bool) int {
 }
 
 func FindLastIndex[T any](slice []T, f func(T) bool) int {
-	for i := len(slice) - 1; i >= 0; i-- {
-		value := slice[i]
+	for i, value := range slices.Backward(slice) {
 		if f(value) {
 			return i
 		}
@@ -524,10 +540,9 @@ func StringifyJson(input any, prefix string, indent string) (string, error) {
 	return string(output), err
 }
 
-func GetScriptKindFromFileName(fileName string) ScriptKind {
-	dotPos := strings.LastIndex(fileName, ".")
-	if dotPos >= 0 {
-		switch strings.ToLower(fileName[dotPos:]) {
+func GetScriptKindFromFileName(fileName tspath.RootedFilePath) ScriptKind {
+	if extension := fileName.AnyExtension(nil, tspath.CaseSensitive); extension != "" {
+		switch strings.ToLower(extension) {
 		case tspath.ExtensionJs, tspath.ExtensionCjs, tspath.ExtensionMjs:
 			return ScriptKindJS
 		case tspath.ExtensionJsx:
@@ -541,6 +556,31 @@ func GetScriptKindFromFileName(fileName string) ScriptKind {
 		}
 	}
 	return ScriptKindUnknown
+}
+
+func GetDefaultExtensionForScriptKind(scriptKind ScriptKind) string {
+	switch scriptKind {
+	case ScriptKindJS:
+		return tspath.ExtensionJs
+	case ScriptKindJSX:
+		return tspath.ExtensionJsx
+	case ScriptKindTSX:
+		return tspath.ExtensionTsx
+	case ScriptKindJSON:
+		return tspath.ExtensionJson
+	default:
+		return tspath.ExtensionTs
+	}
+}
+
+// EnsureScriptKindFromFileName is like GetScriptKindFromFileName, but defaults to
+// ScriptKindTS when the file name has no recognized extension (e.g. files included
+// with allowNonTsExtensions), so the result is always safe to hand to the parser.
+func EnsureScriptKindFromFileName(fileName tspath.RootedFilePath) ScriptKind {
+	if kind := GetScriptKindFromFileName(fileName); kind != ScriptKindUnknown {
+		return kind
+	}
+	return ScriptKindTS
 }
 
 // Given a name and a list of names that are *not* equal to the name, return a spelling suggestion if there is one that is close enough.
@@ -557,6 +597,14 @@ func GetScriptKindFromFileName(fileName string) ScriptKind {
 //
 // @internal
 func GetSpellingSuggestion[T any](name string, candidates iter.Seq[T], getName func(T) string, compare func(T, T) int) T {
+	return getSpellingSuggestion(name, candidates, getName, compare, 0 /*maxCandidates*/)
+}
+
+func GetSpellingSuggestionWithMaxCandidateCount[T any](name string, candidates iter.Seq[T], getName func(T) string, compare func(T, T) int, maxCandidates int) T {
+	return getSpellingSuggestion(name, candidates, getName, compare, maxCandidates)
+}
+
+func getSpellingSuggestion[T any](name string, candidates iter.Seq[T], getName func(T) string, compare func(T, T) int, maxCandidates int) T {
 	runeName := []rune(name)
 	maximumLengthDifference := max(2, int(float64(len(runeName))*0.34))
 	bestDistance := math.Floor(float64(len(runeName))*0.4) + 0.9 // If the best result is worse than this, don't bother.
@@ -564,7 +612,13 @@ func GetSpellingSuggestion[T any](name string, candidates iter.Seq[T], getName f
 	defer levenshteinBuffersPool.Put(buffers)
 	var bestCandidate T
 	hasBest := false
+	checkedCandidates := 0
 	for candidate := range candidates {
+		checkedCandidates++
+		if maxCandidates > 0 && checkedCandidates > maxCandidates {
+			var zero T
+			return zero
+		}
 		candidateName := getName(candidate)
 		maxLen := max(len(candidateName), len(runeName))
 		minLen := min(len(candidateName), len(runeName))
@@ -684,10 +738,6 @@ func IndexAfter(s string, pattern string, startIndex int) int {
 	}
 }
 
-func ShouldRewriteModuleSpecifier(specifier string, compilerOptions *CompilerOptions) bool {
-	return compilerOptions.RewriteRelativeImportExtensions.IsTrue() && tspath.PathIsRelative(specifier) && !tspath.IsDeclarationFileName(specifier) && tspath.HasTSFileExtension(specifier)
-}
-
 func SingleElementSlice[T any](element *T) []*T {
 	if element == nil {
 		return nil
@@ -793,7 +843,8 @@ func Deduplicate[T comparable](slice []T) []T {
 	if len(slice) > 1 {
 		for i, value := range slice {
 			if slices.Contains(slice[:i], value) {
-				result := slices.Clone(slice[:i])
+				result := make([]T, i, len(slice)-1)
+				copy(result, slice[:i])
 				for i++; i < len(slice); i++ {
 					value = slice[i]
 					if !slices.Contains(result, value) {

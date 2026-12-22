@@ -1,0 +1,25 @@
+package fourslash_test
+
+import (
+	"testing"
+
+	"github.com/buke/typescript-go-internal/v7/pkg/fourslash"
+	"github.com/buke/typescript-go-internal/v7/pkg/testutil"
+)
+
+func TestImportNameCodeFix_shorthandPropertyAssignment1(t *testing.T) {
+	t.Parallel()
+	defer testutil.RecoverAndFail(t, "Panic on fourslash test")
+	const content = `// @Filename: /a.ts
+export const a = 1;
+// @Filename: /b.ts
+const b = { /**/a };`
+	f, done := fourslash.NewFourslash(t, nil /*capabilities*/, content)
+	defer done()
+	f.GoToFile(t, "/b.ts")
+	f.VerifyImportFixAtPosition(t, []string{
+		`import { a } from "./a";
+
+const b = { a };`,
+	}, nil /*preferences*/)
+}

@@ -13,12 +13,11 @@ import (
 	"github.com/buke/typescript-go-internal/v7/pkg/json"
 	"github.com/buke/typescript-go-internal/v7/pkg/locale"
 	"github.com/buke/typescript-go-internal/v7/pkg/tsoptions"
-	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 )
 
 func WriteConfigFile(sys System, locale locale.Locale, reportDiagnostic DiagnosticReporter, options *collections.OrderedMap[string, any]) {
 	getCurrentDirectory := sys.GetCurrentDirectory()
-	file := tspath.NormalizePath(tspath.CombinePaths(getCurrentDirectory, "tsconfig.json"))
+	file := getCurrentDirectory.ResolveFile("tsconfig.json")
 	if sys.FS().FileExists(file) {
 		reportDiagnostic(ast.NewCompilerDiagnostic(diagnostics.A_tsconfig_json_file_is_already_defined_at_Colon_0, file))
 	} else {

@@ -292,7 +292,7 @@ func createExternalHelpersImportDeclarationIfNeeded(emitContext *printer.EmitCon
 				// NOTE: We don't need to care about global import collisions as this is a module.
 
 				importSpecifiers := core.Map(helperNames, func(name string) *ast.ImportSpecifierNode {
-					if printer.IsFileLevelUniqueName(sourceFile, name, nil /*hasGlobalName*/) {
+					if emitContext.IsFileLevelUniqueName(sourceFile, name, nil /*hasGlobalName*/) {
 						return emitContext.Factory.NewImportSpecifier(false /*isTypeOnly*/, nil /*propertyName*/, emitContext.Factory.NewIdentifier(name))
 					} else {
 						return emitContext.Factory.NewImportSpecifier(false /*isTypeOnly*/, emitContext.Factory.NewIdentifier(name), emitContext.Factory.NewUnscopedHelperName(name))
@@ -385,6 +385,5 @@ func getImportNeedsImportStarHelper(node *ast.ImportDeclaration) bool {
 func getImportNeedsImportDefaultHelper(node *ast.ImportDeclaration) bool {
 	// Import default is needed if there's a default import or a default ref and no other refs (meaning an import star helper wasn't requested)
 	return !getImportNeedsImportStarHelper(node) && (ast.IsDefaultImport(node.AsNode()) || (node.ImportClause != nil &&
-		ast.IsNamedImports(node.ImportClause.AsImportClause().NamedBindings) &&
 		containsDefaultReference(node.ImportClause.AsImportClause().NamedBindings)))
 }

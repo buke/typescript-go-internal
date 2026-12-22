@@ -6,10 +6,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/buke/typescript-go-internal/v7/pkg/collections"
 	"github.com/buke/typescript-go-internal/v7/pkg/core"
-	"github.com/buke/typescript-go-internal/v7/pkg/stringutil"
+	"github.com/buke/typescript-go-internal/v7/pkg/diagnostics"
+	"github.com/buke/typescript-go-internal/v7/pkg/spanmap"
 	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 	"github.com/zeebo/xxh3"
 )
@@ -71,20 +73,18 @@ func NewNodeFactory(hooks NodeFactoryHooks) *NodeFactory {
 	return &NodeFactory{hooks: hooks}
 }
 
-func newNode(kind Kind, data nodeData, hooks NodeFactoryHooks) *Node {
-	n := data.AsNode()
+func newNode(kind Kind, n *Node, hooks NodeFactoryHooks) *Node {
 	n.Loc = core.UndefinedTextRange()
-	n.Kind = kind
-	n.data = data
+	n.Kind = kind //nolint:customlint
 	if hooks.OnCreate != nil {
 		hooks.OnCreate(n)
 	}
 	return n
 }
 
-func (f *NodeFactory) newNode(kind Kind, data nodeData) *Node {
+func (f *NodeFactory) newNode(kind Kind, n *Node) *Node {
 	f.nodeCount++
-	return newNode(kind, data, f.hooks)
+	return newNode(kind, n, f.hooks)
 }
 
 func (f *NodeFactory) NodeCount() int {
@@ -172,59 +172,36 @@ func (list *ModifierList) Clone(f *NodeFactory) *ModifierList {
 	return res
 }
 
-// AST Node
-// Interface values stored in AST nodes are never typed nil values. Construction code must ensure that
-// interface valued properties either store a true nil or a reference to a non-nil struct.
+// Every concrete AST node embeds Node at offset zero. Kind identifies the
+// enclosing allocation, which generated accessors recover without a data pointer.
+// Kind is set only by newNode; the protectedfield lint rejects other writes.
 
 type Node struct {
-	Kind   Kind
+	Kind   Kind `customlint:"protected"`
 	Flags  NodeFlags
 	Loc    core.TextRange
 	id     atomic.Uint64
 	Parent *Node
-	data   nodeData
 }
 
-// Node accessors. Some accessors are implemented as methods on NodeData, others are implemented though
-// type switches. Either approach is fine. Interface methods are likely more performant, but have higher
-// code size costs because we have hundreds of implementations of the NodeData interface.
+// Shared node accessors dispatch on Kind to the enclosing concrete node.
 
 func (n *Node) AsNode() *Node { return n }
 func (n *Node) Pos() int      { return n.Loc.Pos() }
 func (n *Node) End() int      { return n.Loc.End() }
 func (n *Node) IterChildren() iter.Seq[*Node] {
-	// Implemented directly (rather than through the nodeData interface) so that the
-	// returned iterator and the visitor closure it passes to ForEachChild do not
-	// escape: an interface call is opaque to escape analysis. `true` stops a TS
-	// visitor early, whereas `false` stops a Go iterator yield, so the result is
-	// inverted.
+	// `true` stops a TS visitor early, whereas `false` stops a Go iterator yield,
+	// so the result is inverted.
 	return func(yield func(*Node) bool) {
 		n.ForEachChild(func(child *Node) bool {
 			return !yield(child)
 		})
 	}
 }
-func (n *Node) Clone(f NodeFactoryCoercible) *Node        { return n.data.Clone(f) }
-func (n *Node) VisitEachChild(v *NodeVisitor) *Node       { return n.data.VisitEachChild(v) }
-func (n *Node) Name() *DeclarationName                    { return n.data.Name() }
-func (n *Node) Modifiers() *ModifierList                  { return n.data.Modifiers() }
-func (n *Node) FlowNodeData() *FlowNodeBase               { return n.data.FlowNodeData() }
-func (n *Node) DeclarationData() *DeclarationBase         { return n.data.DeclarationData() }
-func (n *Node) ExportableData() *ExportableBase           { return n.data.ExportableData() }
-func (n *Node) LocalsContainerData() *LocalsContainerBase { return n.data.LocalsContainerData() }
-func (n *Node) FunctionLikeData() *FunctionLikeBase       { return n.data.FunctionLikeData() }
-func (n *Node) ParameterList() *ParameterList             { return n.data.FunctionLikeData().Parameters }
-func (n *Node) Parameters() []*ParameterDeclarationNode   { return n.ParameterList().Nodes }
-func (n *Node) ClassLikeData() *ClassLikeBase             { return n.data.ClassLikeData() }
-func (n *Node) BodyData() *BodyBase                       { return n.data.BodyData() }
-func (n *Node) SubtreeFacts() SubtreeFacts                { return n.data.SubtreeFacts() }
-func (n *Node) propagateSubtreeFacts() SubtreeFacts       { return n.data.propagateSubtreeFacts() }
-func (n *Node) LiteralLikeData() *LiteralLikeNodeBase     { return n.data.LiteralLikeData() }
-func (n *Node) TemplateLiteralLikeData() *TemplateLiteralLikeNodeBase {
-	return n.data.TemplateLiteralLikeData()
-}
-func (n *Node) KindString() string { return n.Kind.String() }
-func (n *Node) KindValue() int16   { return int16(n.Kind) }
+func (n *Node) ParameterList() *ParameterList           { return n.FunctionLikeData().Parameters }
+func (n *Node) Parameters() []*ParameterDeclarationNode { return n.ParameterList().Nodes }
+func (n *Node) KindString() string                      { return n.Kind.String() }
+func (n *Node) KindValue() int16                        { return int16(n.Kind) }
 func (n *Node) Decorators() []*Node {
 	if n.Modifiers() == nil {
 		return nil
@@ -234,8 +211,7 @@ func (n *Node) Decorators() []*Node {
 
 type MutableNode Node
 
-func (n *Node) AsMutable() *MutableNode                     { return (*MutableNode)(n) }
-func (n *MutableNode) SetModifiers(modifiers *ModifierList) { n.data.setModifiers(modifiers) }
+func (n *Node) AsMutable() *MutableNode { return (*MutableNode)(n) }
 
 func (n *Node) Symbol() *Symbol {
 	data := n.DeclarationData()
@@ -304,7 +280,7 @@ func (n *Node) Text() string {
 	case KindJSDocLinkPlain:
 		return strings.Join(n.AsJSDocLinkPlain().text, "")
 	}
-	panic(fmt.Sprintf("Unhandled case in Node.Text: %T", n.data))
+	panic(fmt.Sprintf("Unhandled case in Node.Text: %s", n.Kind))
 }
 
 func (n *Node) Expression() *Node {
@@ -362,7 +338,7 @@ func (n *Node) Expression() *Node {
 	case KindSwitchStatement:
 		return n.AsSwitchStatement().Expression
 	case KindCaseClause:
-		return n.AsCaseOrDefaultClause().Expression
+		return n.AsCaseClause().Expression
 	case KindExpressionStatement:
 		return n.AsExpressionStatement().Expression
 	case KindReturnStatement:
@@ -451,7 +427,7 @@ func (m *MutableNode) SetExpression(expr *Node) {
 	case KindSwitchStatement:
 		n.AsSwitchStatement().Expression = expr
 	case KindCaseClause:
-		n.AsCaseOrDefaultClause().Expression = expr
+		n.AsCaseClause().Expression = expr
 	case KindExpressionStatement:
 		n.AsExpressionStatement().Expression = expr
 	case KindReturnStatement:
@@ -587,7 +563,7 @@ func (n *Node) StatementList() *NodeList {
 	case KindModuleBlock:
 		return n.AsModuleBlock().Statements
 	case KindCaseClause, KindDefaultClause:
-		return n.AsCaseOrDefaultClause().Statements
+		return n.CaseOrDefaultClauseData().Statements
 	}
 	panic("Unhandled case in Node.StatementList: " + n.Kind.String())
 }
@@ -968,6 +944,8 @@ func (n *Node) Attributes() *Node {
 		return n.AsJsxOpeningElement().Attributes
 	case KindJsxSelfClosingElement:
 		return n.AsJsxSelfClosingElement().Attributes
+	case KindModuleDeclaration:
+		return n.AsModuleDeclaration().Attributes
 	}
 	panic("Unhandled case in Node.Attributes: " + n.Kind.String())
 }
@@ -1169,71 +1147,28 @@ func (n *Node) Contains(descendant *Node) bool {
 // Node casts
 
 func (n *Node) AsFlowSwitchClauseData() *FlowSwitchClauseData {
-	return n.data.(*FlowSwitchClauseData)
+	if n.Kind != kindFlowSwitchClauseData {
+		panic("Invalid node cast to FlowSwitchClauseData")
+	}
+	// SAFETY: Only NewFlowSwitchClauseData assigns this kind, to the Node header embedded at
+	// offset zero of a FlowSwitchClauseData.
+	return (*FlowSwitchClauseData)(unsafe.Pointer(n))
 }
 
 func (n *Node) AsFlowReduceLabelData() *FlowReduceLabelData {
-	return n.data.(*FlowReduceLabelData)
+	if n.Kind != kindFlowReduceLabelData {
+		panic("Invalid node cast to FlowReduceLabelData")
+	}
+	// SAFETY: Only NewFlowReduceLabelData assigns this kind, to the Node header embedded at
+	// offset zero of a FlowReduceLabelData.
+	return (*FlowReduceLabelData)(unsafe.Pointer(n))
 }
 
-// NodeData
-
-type nodeData interface {
-	AsNode() *Node
-	ForEachChild(v Visitor) bool
-	VisitEachChild(v *NodeVisitor) *Node
-	Clone(v NodeFactoryCoercible) *Node
-	Name() *DeclarationName
-	Modifiers() *ModifierList
-	setModifiers(modifiers *ModifierList)
-	FlowNodeData() *FlowNodeBase
-	DeclarationData() *DeclarationBase
-	ExportableData() *ExportableBase
-	LocalsContainerData() *LocalsContainerBase
-	FunctionLikeData() *FunctionLikeBase
-	ClassLikeData() *ClassLikeBase
-	BodyData() *BodyBase
-	LiteralLikeData() *LiteralLikeNodeBase
-	TemplateLiteralLikeData() *TemplateLiteralLikeNodeBase
-	SubtreeFacts() SubtreeFacts
-	computeSubtreeFacts() SubtreeFacts
-	subtreeFactsWorker(self nodeData) SubtreeFacts
-	propagateSubtreeFacts() SubtreeFacts
-}
-
-// NodeDefault
-
+// NodeDefault keeps Node methods one promotion level below fields such as Text,
+// Body, TypeParameters, and Parameters supplied by bases embedded alongside
+// NodeBase. Embedding Node directly in NodeBase makes those selectors ambiguous.
 type NodeDefault struct {
 	Node
-}
-
-func (node *NodeDefault) AsNode() *Node               { return &node.Node }
-func (node *NodeDefault) ForEachChild(v Visitor) bool { return false }
-
-func (node *NodeDefault) VisitEachChild(v *NodeVisitor) *Node                   { return node.AsNode() }
-func (node *NodeDefault) Clone(v NodeFactoryCoercible) *Node                    { return nil }
-func (node *NodeDefault) Name() *DeclarationName                                { return nil }
-func (node *NodeDefault) Modifiers() *ModifierList                              { return nil }
-func (node *NodeDefault) setModifiers(modifiers *ModifierList)                  {}
-func (node *NodeDefault) FlowNodeData() *FlowNodeBase                           { return nil }
-func (node *NodeDefault) DeclarationData() *DeclarationBase                     { return nil }
-func (node *NodeDefault) ExportableData() *ExportableBase                       { return nil }
-func (node *NodeDefault) LocalsContainerData() *LocalsContainerBase             { return nil }
-func (node *NodeDefault) FunctionLikeData() *FunctionLikeBase                   { return nil }
-func (node *NodeDefault) ClassLikeData() *ClassLikeBase                         { return nil }
-func (node *NodeDefault) BodyData() *BodyBase                                   { return nil }
-func (node *NodeDefault) LiteralLikeData() *LiteralLikeNodeBase                 { return nil }
-func (node *NodeDefault) TemplateLiteralLikeData() *TemplateLiteralLikeNodeBase { return nil }
-func (node *NodeDefault) SubtreeFacts() SubtreeFacts {
-	return node.data.subtreeFactsWorker(node.data)
-}
-
-func (node *NodeDefault) subtreeFactsWorker(self nodeData) SubtreeFacts {
-	// To avoid excessive conditional checks, the default implementation of subtreeFactsWorker directly invokes
-	// computeSubtreeFacts. More complex nodes should implement CompositeNodeBase, which overrides this
-	// method to cache the result. `self` is passed along to ensure we lookup `computeSubtreeFacts` on the
-	// correct type, as `CompositeNodeBase` does not, itself, inherit from `Node`.
-	return self.computeSubtreeFacts()
 }
 
 func (node *NodeDefault) computeSubtreeFacts() SubtreeFacts {
@@ -1241,10 +1176,8 @@ func (node *NodeDefault) computeSubtreeFacts() SubtreeFacts {
 }
 
 func (node *NodeDefault) propagateSubtreeFacts() SubtreeFacts {
-	return node.data.SubtreeFacts() & ^SubtreeExclusionsNode
+	return node.SubtreeFacts() & ^SubtreeExclusionsNode
 }
-
-// NodeBase
 
 type NodeBase struct {
 	NodeDefault
@@ -1541,6 +1474,10 @@ func (node *FunctionLikeBase) FunctionLikeData() *FunctionLikeBase { return node
 
 func (node *BodyBase) BodyData() *BodyBase { return node }
 
+func (node *CaseOrDefaultClauseBase) CaseOrDefaultClauseData() *CaseOrDefaultClauseBase {
+	return node
+}
+
 // FunctionLikeWithBodyBase
 
 func (node *FunctionLikeWithBodyBase) LocalsContainerData() *LocalsContainerBase {
@@ -1596,7 +1533,7 @@ func (node *Node) EagerJSDoc(file *SourceFile) []*Node {
 
 // CompositeBase
 
-func (node *CompositeBase) subtreeFactsWorker(self nodeData) SubtreeFacts {
+func (node *CompositeBase) subtreeFactsWorker(self *Node) SubtreeFacts {
 	// computeSubtreeFacts() is expected to be idempotent, so races will only impact time, not correctness.
 	facts := SubtreeFacts(node.facts.Load())
 	if facts&SubtreeFactsComputed == 0 {
@@ -1921,7 +1858,6 @@ func (node *ExportSpecifier) computeSubtreeFacts() SubtreeFacts {
 
 // NamedMemberBase
 
-func (node *NamedMemberBase) DeclarationData() *DeclarationBase    { return &node.DeclarationBase }
 func (node *NamedMemberBase) Modifiers() *ModifierList             { return node.modifiers }
 func (node *NamedMemberBase) setModifiers(modifiers *ModifierList) { node.modifiers = modifiers }
 func (node *NamedMemberBase) Name() *DeclarationName               { return node.name }
@@ -2131,7 +2067,7 @@ func (node *CallExpression) computeSubtreeFacts() SubtreeFacts {
 		propagateSubtreeFacts(node.QuestionDotToken) |
 		propagateEraseableSyntaxListSubtreeFacts(node.TypeArguments) |
 		propagateNodeListSubtreeFacts(node.Arguments, propagateSubtreeFacts) |
-		core.IfElse(node.Expression.Kind == KindImportKeyword, SubtreeContainsDynamicImport, SubtreeFactsNone)
+		core.IfElse(IsImportCall(node.AsNode()), SubtreeContainsDynamicImport, SubtreeFactsNone)
 }
 
 func (node *CallExpression) propagateSubtreeFacts() SubtreeFacts {
@@ -2212,44 +2148,28 @@ func (node *ExpressionWithTypeArguments) computeSubtreeFacts() SubtreeFacts {
 		propagateEraseableSyntaxListSubtreeFacts(node.TypeArguments)
 }
 
-func (node *ImportAttributesNode) GetResolutionModeOverride( /* !!! grammarErrorOnNode?: (node: Node, diagnostic: DiagnosticMessage) => void*/ ) (core.ResolutionMode, bool) {
+func (node *ImportAttributesNode) GetResolutionModeOverride(grammarErrorOnNode func(node *Node, message *diagnostics.Message, args ...any) bool) (core.ResolutionMode, bool) {
 	if node == nil {
 		return core.ResolutionModeNone, false
 	}
 
 	attributes := node.AsImportAttributes().Attributes
 
-	if len(attributes.Nodes) != 1 {
-		// !!!
-		// grammarErrorOnNode?.(
-		//     node,
-		//     node.token === SyntaxKind.WithKeyword
-		//         ? Diagnostics.Type_import_attributes_should_have_exactly_one_key_resolution_mode_with_value_import_or_require
-		//         : Diagnostics.Type_import_assertions_should_have_exactly_one_key_resolution_mode_with_value_import_or_require,
-		// );
+	attribute := core.Find(attributes.Nodes, func(attribute *Node) bool {
+		return attribute.Name().Text() == "resolution-mode"
+	})
+	if attribute == nil {
 		return core.ResolutionModeNone, false
 	}
 
-	elem := attributes.Nodes[0].AsImportAttribute()
-	if !IsStringLiteralLike(elem.Name()) {
-		return core.ResolutionModeNone, false
-	}
-	if elem.Name().Text() != "resolution-mode" {
-		// !!!
-		// grammarErrorOnNode?.(
-		//     elem.name,
-		//     node.token === SyntaxKind.WithKeyword
-		//         ? Diagnostics.resolution_mode_is_the_only_valid_key_for_type_import_attributes
-		//         : Diagnostics.resolution_mode_is_the_only_valid_key_for_type_import_assertions,
-		// );
-		return core.ResolutionModeNone, false
-	}
+	elem := attribute.AsImportAttribute()
 	if !IsStringLiteralLike(elem.Value) {
 		return core.ResolutionModeNone, false
 	}
 	if elem.Value.Text() != "import" && elem.Value.Text() != "require" {
-		// !!!
-		// grammarErrorOnNode?.(elem.value, Diagnostics.resolution_mode_should_be_either_require_or_import);
+		if grammarErrorOnNode != nil {
+			grammarErrorOnNode(elem.Value, diagnostics.X_resolution_mode_should_be_either_require_or_import)
+		}
 		return core.ResolutionModeNone, false
 	}
 	if elem.Value.Text() == "import" {
@@ -2260,10 +2180,6 @@ func (node *ImportAttributesNode) GetResolutionModeOverride( /* !!! grammarError
 }
 
 // FunctionOrConstructorTypeNodeBase
-
-func (node *FunctionOrConstructorTypeNodeBase) DeclarationData() *DeclarationBase {
-	return node.FunctionLikeBase.DeclarationData()
-}
 
 func (node *TemplateLiteralLikeNodeBase) LiteralLikeData() *LiteralLikeNodeBase {
 	return &node.LiteralLikeNodeBase
@@ -2395,7 +2311,7 @@ type CommentDirective struct {
 
 type SourceFileMetaData struct {
 	PackageJsonType      string
-	PackageJsonDirectory string
+	PackageJsonDirectory tspath.RootedDirectoryPath
 	ImpliedNodeFormat    core.ResolutionMode
 }
 
@@ -2419,15 +2335,15 @@ func NewSourceFileDataKey[T any]() *SourceFileDataKey[T] {
 	return &SourceFileDataKey[T]{key: sourceFileDataKey(sourceFileDataKeyCounter.Add(1))}
 }
 
-func GetOrComputeSourceFileData[T any](file *SourceFile, key *SourceFileDataKey[T], compute func(*SourceFile) T) T {
-	cell := getSourceFileDataCell(file, key)
+func (file *SourceFile) GetOrComputeData[T any](key *SourceFileDataKey[T], compute func(*SourceFile) T) T {
+	cell := file.getDataCell(key)
 	cell.once.Do(func() {
 		cell.value = compute(file)
 	})
 	return cell.value
 }
 
-func getSourceFileDataCell[T any](file *SourceFile, key *SourceFileDataKey[T]) *sourceFileDataCell[T] {
+func (file *SourceFile) getDataCell[T any](key *SourceFileDataKey[T]) *sourceFileDataCell[T] {
 	if key == nil || key.key == 0 {
 		panic("invalid SourceFileDataKey; use NewSourceFileDataKey")
 	}
@@ -2452,8 +2368,8 @@ type CheckJsDirective struct {
 }
 
 type HasFileName interface {
-	FileName() string
-	Path() tspath.Path
+	FileName() tspath.RootedFilePath
+	PathKey() tspath.PathKey
 }
 
 type TokenCacheKey struct {
@@ -2468,11 +2384,12 @@ type SourceFile struct {
 	CompositeBase
 
 	// Fields set by NewSourceFile
-	fileName       string // For debugging convenience
-	parseOptions   SourceFileParseOptions
-	text           string
-	Statements     *NodeList  // NodeList[*Statement]
-	EndOfFileToken *TokenNode // TokenNode[*EndOfFileToken]
+	fileName          tspath.RootedFilePath // For debugging convenience
+	parseOptions      SourceFileParseOptions
+	text              string
+	contentMapperInfo *ContentMapperSourceFileInfo
+	Statements        *NodeList  // NodeList[*Statement]
+	EndOfFileToken    *TokenNode // TokenNode[*EndOfFileToken]
 
 	// Fields for lazily-computed data owned by packages outside ast.
 	dataMu sync.Mutex
@@ -2485,9 +2402,7 @@ type SourceFile struct {
 	LanguageVariant             core.LanguageVariant
 	ScriptKind                  core.ScriptKind
 	IsDeclarationFile           bool
-	ContainsNonASCII            bool
 	UsesUriStyleNodeCoreModules core.Tristate
-	Identifiers                 map[string]string
 	IdentifierCount             int
 	imports                     []*LiteralLikeNode // []LiteralLikeNode
 	ModuleAugmentations         []*ModuleName      // []ModuleName
@@ -2496,6 +2411,8 @@ type SourceFile struct {
 	jsdocCache                  map[*Node][]*Node
 	jsdocMu                     sync.RWMutex
 	hasLazyJSDoc                bool
+	identifiersOnce             sync.Once
+	identifiers                 collections.Set[string]
 	ReparsedClones              []*Node
 	Pragmas                     []Pragma
 	ReferencedFiles             []*FileReference
@@ -2511,15 +2428,12 @@ type SourceFile struct {
 
 	// Fields set by binder
 
-	isBound                   atomic.Bool
-	bindOnce                  sync.Once
-	bindDiagnostics           []*Diagnostic
-	BindSuggestionDiagnostics []*Diagnostic
-	EndFlowNode               *FlowNode
-	SymbolCount               int
-	ClassifiableNames         collections.Set[string]
-	PatternAmbientModules     []*PatternAmbientModule
-	GlobalExports             SymbolTable
+	isBound               atomic.Bool
+	bindOnce              sync.Once
+	bindDiagnostics       []*Diagnostic
+	SymbolCount           int
+	PatternAmbientModules []*PatternAmbientModule
+	GlobalExports         SymbolTable
 
 	// Fields set by ECMALineMap
 
@@ -2544,17 +2458,13 @@ type SourceFile struct {
 }
 
 func (f *NodeFactory) NewSourceFile(opts SourceFileParseOptions, text string, statements *NodeList, endOfFileToken *TokenNode) *Node {
-	if tspath.GetEncodedRootLength(opts.FileName) == 0 || opts.FileName != tspath.NormalizePath(opts.FileName) {
-		panic(fmt.Sprintf("fileName should be normalized and absolute: %q", opts.FileName))
-	}
 	data := &SourceFile{}
 	data.fileName = opts.FileName
 	data.parseOptions = opts
 	data.text = text
-	data.ContainsNonASCII = stringutil.ContainsNonASCII(text)
 	data.Statements = statements
 	data.EndOfFileToken = endOfFileToken
-	return f.newNode(KindSourceFile, data)
+	return f.newNode(KindSourceFile, data.AsNode())
 }
 
 func (node *SourceFile) ParseOptions() SourceFileParseOptions {
@@ -2565,12 +2475,171 @@ func (node *SourceFile) Text() string {
 	return node.text
 }
 
-func (node *SourceFile) FileName() string {
+// OriginalText returns the untransformed source text for content-mapped files, or Text() otherwise.
+func (node *SourceFile) OriginalText() string {
+	if node.ContentMapper() != "" {
+		return node.contentMapperInfo.OriginalText
+	}
+	return node.text
+}
+
+// OriginalFileName returns the canonical filename associated with a supplemental source file, or FileName() otherwise.
+func (node *SourceFile) OriginalFileName() tspath.RootedFilePath {
+	if canonical := node.CanonicalSourceFile(); canonical != nil {
+		return canonical.FileName()
+	}
+	return node.FileName()
+}
+
+// SpanMap returns the span map that maps positions in this file's transformed Text() back to its
+// original, untransformed content, or nil if the file is not content-mapped (or is a failure stub).
+// The returned map is nil-safe: a nil map maps positions identically.
+func (node *SourceFile) SpanMap() *spanmap.SpanMap {
+	if node.contentMapperInfo == nil {
+		return nil
+	}
+	return node.contentMapperInfo.SpanMap
+}
+
+// IsContentMapped reports whether this file was produced by a content mapper.
+func (node *SourceFile) IsContentMapped() bool {
+	return node.contentMapperInfo != nil
+}
+
+// ContentMapper returns the identity of the content mapper that produced this file, or "" if the file
+// was not produced by a content mapper (or the mapper did not identify itself).
+func (node *SourceFile) ContentMapper() string {
+	if node.contentMapperInfo == nil {
+		return ""
+	}
+	return node.contentMapperInfo.ContentMapper
+}
+
+// IsContentMapperFailureStub reports whether this file is the empty placeholder produced when a content
+// mapper's transform failed.
+func (node *SourceFile) IsContentMapperFailureStub() bool {
+	return node.ContentMapper() != "" && node.SpanMap() == nil
+}
+
+func (node *SourceFile) ContentMapperTransformIdentity() string {
+	if node.contentMapperInfo == nil {
+		return ""
+	}
+	return node.contentMapperInfo.TransformIdentity
+}
+
+func (node *SourceFile) VirtualFileName() tspath.RootedFilePath {
+	if node.contentMapperInfo == nil {
+		return ""
+	}
+	return node.contentMapperInfo.VirtualFileName
+}
+
+type MappedDiagnosticDirectivePolicy uint8
+
+const (
+	MappedDiagnosticDirectivePolicyIgnore MappedDiagnosticDirectivePolicy = iota
+	MappedDiagnosticDirectivePolicyExpect
+)
+
+type MappedDiagnosticDirective struct {
+	OriginalRange     core.TextRange
+	VirtualRange      core.TextRange
+	Policy            MappedDiagnosticDirectivePolicy
+	UnusedCode        int32
+	UnusedMessageText string
+	Source            string
+}
+
+type ContentMapperSourceFileInfo struct {
+	ContentMapper           string
+	TransformIdentity       string
+	ParseOptions            SourceFileParseOptions
+	VirtualFileName         tspath.RootedFilePath
+	OriginalText            string
+	SpanMap                 *spanmap.SpanMap
+	DiagnosticDirectives    []MappedDiagnosticDirective
+	SupplementalSourceFiles []*SourceFile
+	CanonicalSourceFile     *SourceFile
+}
+
+// ContentMapperParseOptions returns the parse options used to acquire this file from the mapped parse cache.
+func (node *SourceFile) ContentMapperParseOptions() SourceFileParseOptions {
+	if node.contentMapperInfo == nil {
+		return SourceFileParseOptions{}
+	}
+	return node.contentMapperInfo.ParseOptions
+}
+
+// SetContentMapperInfo initializes all content-mapper metadata before the source file is published.
+func (node *SourceFile) SetContentMapperInfo(info ContentMapperSourceFileInfo) {
+	if node.contentMapperInfo != nil {
+		panic("content mapper source file info already set")
+	}
+	node.contentMapperInfo = &info
+}
+
+func (node *SourceFile) DiagnosticDirectives() []MappedDiagnosticDirective {
+	if node.contentMapperInfo == nil {
+		return nil
+	}
+	return node.contentMapperInfo.DiagnosticDirectives
+}
+
+// SupplementalSourceFiles returns the additional outputs produced from this canonical source file.
+func (node *SourceFile) SupplementalSourceFiles() []*SourceFile {
+	if node.contentMapperInfo == nil {
+		return nil
+	}
+	return node.contentMapperInfo.SupplementalSourceFiles
+}
+
+// CanonicalSourceFile returns the canonical output associated with this supplemental source file.
+func (node *SourceFile) CanonicalSourceFile() *SourceFile {
+	if node.contentMapperInfo == nil {
+		return nil
+	}
+	return node.contentMapperInfo.CanonicalSourceFile
+}
+
+// IsContentMapperSupplemental reports whether this is an unnamed supplemental mapper output.
+func (node *SourceFile) IsContentMapperSupplemental() bool {
+	return node.CanonicalSourceFile() != nil
+}
+
+func (file *SourceFile) HasIdentifier(name string) bool {
+	file.identifiersOnce.Do(func() {
+		file.identifiers = collectIdentifiersForSourceFile(file)
+	})
+	return file.identifiers.Has(name)
+}
+
+func collectIdentifiersForSourceFile(sourceFile *SourceFile) collections.Set[string] {
+	var identifiers collections.Set[string]
+	var collect func(*Node) bool
+	collect = func(node *Node) bool {
+		switch node.Kind {
+		case KindIdentifier,
+			KindPrivateIdentifier,
+			KindStringLiteral,
+			KindNumericLiteral,
+			KindBigIntLiteral,
+			KindNoSubstitutionTemplateLiteral:
+			identifiers.Add(node.Text())
+		}
+		node.ForEachChild(collect)
+		return false
+	}
+	collect(sourceFile.AsNode())
+	return identifiers
+}
+
+func (node *SourceFile) FileName() tspath.RootedFilePath {
 	return node.parseOptions.FileName
 }
 
-func (node *SourceFile) Path() tspath.Path {
-	return node.parseOptions.Path
+func (node *SourceFile) PathKey() tspath.PathKey {
+	return node.parseOptions.PathKey
 }
 
 func (node *SourceFile) Imports() []*LiteralLikeNode {
@@ -2649,7 +2718,7 @@ func (node *SourceFile) ForEachChild(v Visitor) bool {
 }
 
 func (node *SourceFile) VisitEachChild(v *NodeVisitor) *Node {
-	return v.Factory.UpdateSourceFile(node, v.visitTopLevelStatements(node.Statements), v.visitToken(node.EndOfFileToken))
+	return v.Factory.UpdateSourceFile(node, requiredChild(node.Statements, v.visitTopLevelStatements(node.Statements)), requiredChild(node.EndOfFileToken, v.visitToken(node.EndOfFileToken)))
 }
 
 func (node *SourceFile) IsJS() bool {
@@ -2658,12 +2727,13 @@ func (node *SourceFile) IsJS() bool {
 
 func (node *SourceFile) copyFrom(other *SourceFile) {
 	// Do not copy fields set by NewSourceFile (Text, FileName, Path, or Statements)
+	if other.contentMapperInfo != nil {
+		node.SetContentMapperInfo(*other.contentMapperInfo)
+	}
 	node.LanguageVariant = other.LanguageVariant
 	node.ScriptKind = other.ScriptKind
 	node.IsDeclarationFile = other.IsDeclarationFile
-	node.ContainsNonASCII = other.ContainsNonASCII
 	node.UsesUriStyleNodeCoreModules = other.UsesUriStyleNodeCoreModules
-	node.Identifiers = other.Identifiers
 	node.imports = other.imports
 	node.ModuleAugmentations = other.ModuleAugmentations
 	node.AmbientModuleNames = other.AmbientModuleNames
@@ -2753,11 +2823,7 @@ func (node *SourceFile) IsBound() bool {
 // GetPositionMap returns the PositionMap for this source file, computing it lazily.
 func (file *SourceFile) GetPositionMap() *PositionMap {
 	file.positionMapOnce.Do(func() {
-		if !file.ContainsNonASCII {
-			file.positionMap = &PositionMap{asciiOnly: true}
-		} else {
-			file.positionMap = ComputePositionMap(file.Text())
-		}
+		file.positionMap = ComputePositionMap(file.Text())
 	})
 	return file.positionMap
 }
@@ -3047,7 +3113,16 @@ func forEachChild_JSDocParameterOrPropertyTag(node *JSDocParameterOrPropertyTag,
 }
 
 func visitEachChild_JSDocParameterOrPropertyTag(node *JSDocParameterOrPropertyTag, v *NodeVisitor) *Node {
-	return v.Factory.UpdateJSDocParameterOrPropertyTag(node, v.visitNode(node.TagName), v.visitNode(node.name), node.IsBracketed, v.visitNode(node.TypeExpression), node.IsNameFirst, v.visitNodes(node.Comment))
+	tagName := v.visitNode(node.TagName)
+	var name, typeExpression *Node
+	if node.IsNameFirst {
+		name = v.visitNode(node.name)
+		typeExpression = v.visitNode(node.TypeExpression)
+	} else {
+		typeExpression = v.visitNode(node.TypeExpression)
+		name = v.visitNode(node.name)
+	}
+	return v.Factory.UpdateJSDocParameterOrPropertyTag(node, requiredChild(node.TagName, tagName), requiredChild(node.name, name), node.IsBracketed, typeExpression, node.IsNameFirst, v.visitNodes(node.Comment))
 }
 
 func (f *NodeFactory) ReleaseArenas() {

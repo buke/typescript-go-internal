@@ -7,9 +7,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/buke/typescript-go-internal/v7/pkg/bundled"
 	"github.com/buke/typescript-go-internal/v7/pkg/core"
+	"github.com/buke/typescript-go-internal/v7/pkg/locale"
 	"github.com/buke/typescript-go-internal/v7/pkg/ls/lsutil"
 	"github.com/buke/typescript-go-internal/v7/pkg/lsp/lsproto"
 	"github.com/buke/typescript-go-internal/v7/pkg/project"
@@ -52,7 +55,7 @@ func TestSession(t *testing.T) {
 			snapshot = session.Snapshot()
 			assert.Equal(t, len(snapshot.ProjectCollection.Projects()), 1)
 
-			configuredProject := snapshot.ProjectCollection.ConfiguredProject(tspath.Path("/home/projects/ts/p1/tsconfig.json"))
+			configuredProject := snapshot.ProjectCollection.ConfiguredProject(tspath.PathKey("/home/projects/ts/p1/tsconfig.json"))
 			assert.Assert(t, configuredProject != nil)
 
 			// Get language service to access the program
@@ -74,7 +77,7 @@ func TestSession(t *testing.T) {
 			assert.Equal(t, len(snapshot.ProjectCollection.Projects()), 2)
 
 			// Should have both configured project (for tsconfig.json) and inferred project
-			configuredProject := snapshot.ProjectCollection.ConfiguredProject(tspath.Path("/home/projects/ts/p1/tsconfig.json"))
+			configuredProject := snapshot.ProjectCollection.ConfiguredProject(tspath.PathKey("/home/projects/ts/p1/tsconfig.json"))
 			inferredProject := snapshot.ProjectCollection.InferredProject()
 			assert.Assert(t, configuredProject != nil)
 			assert.Assert(t, inferredProject != nil)
@@ -110,6 +113,27 @@ func TestSession(t *testing.T) {
 			assert.NilError(t, err)
 			program := ls.GetProgram()
 			assert.Assert(t, program.GetSourceFile("/home/projects/TS/p1/index.js") != nil)
+		})
+
+		t.Run("inferred project extensionless file", func(t *testing.T) {
+			t.Parallel()
+			files := map[string]any{
+				"/home/projects/TS/p1/script": `const x = 1;`,
+			}
+			session, _ := projecttestutil.Setup(files)
+
+			session.DidOpenFile(context.Background(), "file:///home/projects/TS/p1/script", 1, files["/home/projects/TS/p1/script"].(string), lsproto.LanguageKind("plaintext"))
+
+			snapshot := session.Snapshot()
+			assert.Equal(t, len(snapshot.ProjectCollection.Projects()), 1)
+			assert.Assert(t, snapshot.ProjectCollection.InferredProject() != nil)
+
+			ls, err := session.GetLanguageService(context.Background(), "file:///home/projects/TS/p1/script")
+			assert.NilError(t, err)
+			program := ls.GetProgram()
+			file := program.GetSourceFile("/home/projects/TS/p1/script")
+			assert.Assert(t, file != nil)
+			assert.Equal(t, file.ScriptKind, core.ScriptKindTS)
 		})
 	})
 
@@ -505,6 +529,41 @@ func TestSession(t *testing.T) {
 			snapshot = session.Snapshot()
 			assert.Equal(t, snapshot.GetFile("/home/projects/TS/p1/src/index.ts").MatchesDiskText(), true)
 		})
+
+		t.Run("created watch event compares overlay with disk in either order", func(t *testing.T) {
+			t.Parallel()
+			for _, saveFirst := range []bool{true, false} {
+				name := "watch event first"
+				if saveFirst {
+					name = "save event first"
+				}
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					session, utils := projecttestutil.Setup(defaultFiles)
+					const uri = lsproto.DocumentUri("file:///home/projects/TS/p1/src/index.ts")
+					overlayContent := defaultFiles["/home/projects/TS/p1/src/index.ts"].(string)
+					session.DidOpenFile(context.Background(), uri, 1, overlayContent, lsproto.LanguageKindTypeScript)
+					assert.NilError(t, utils.FS().WriteFile(uri.FileName(), "const disk = true;"))
+
+					watch := func() {
+						session.DidChangeWatchedFiles(context.Background(), []*lsproto.FileEvent{{Type: lsproto.FileChangeTypeCreated, Uri: uri}})
+					}
+					if saveFirst {
+						session.DidSaveFile(context.Background(), uri)
+						watch()
+					} else {
+						watch()
+						session.DidSaveFile(context.Background(), uri)
+					}
+
+					session.WaitForBackgroundTasks()
+					session.DidOpenFile(context.Background(), "file:///home/projects/TS/p1/src/x.ts", 1, defaultFiles["/home/projects/TS/p1/src/x.ts"].(string), lsproto.LanguageKindTypeScript)
+					file := session.Snapshot().GetFile(uri.FileName())
+					assert.Equal(t, file.Content(), overlayContent)
+					assert.Assert(t, !file.MatchesDiskText())
+				})
+			}
+		})
 	})
 
 	t.Run("Source file sharing", func(t *testing.T) {
@@ -637,6 +696,74 @@ func TestSession(t *testing.T) {
 			assert.Check(t, lsAfter.GetProgram() != programBefore)
 		})
 
+		t.Run("create closed program file reloads content (atomic save)", func(t *testing.T) {
+			t.Parallel()
+			files := maps.Clone(defaultFiles)
+			session, utils := projecttestutil.Setup(files)
+
+			session.DidOpenFile(context.Background(), "file:///home/projects/TS/p1/src/index.ts", 1, files["/home/projects/TS/p1/src/index.ts"].(string), lsproto.LanguageKindTypeScript)
+
+			lsBefore, err := session.GetLanguageService(context.Background(), "file:///home/projects/TS/p1/src/index.ts")
+			assert.NilError(t, err)
+			programBefore := lsBefore.GetProgram()
+
+			err = utils.FS().WriteFile("/home/projects/TS/p1/src/x.ts", `export const x = 2;`)
+			assert.NilError(t, err)
+
+			// Simulate atomic save / rename where watcher reports Created (type 1)
+			session.DidChangeWatchedFiles(context.Background(), []*lsproto.FileEvent{
+				{
+					Type: lsproto.FileChangeTypeCreated,
+					Uri:  "file:///home/projects/TS/p1/src/x.ts",
+				},
+			})
+
+			lsAfter, err := session.GetLanguageService(context.Background(), "file:///home/projects/TS/p1/src/index.ts")
+			assert.NilError(t, err)
+			assert.Check(t, lsAfter.GetProgram() != programBefore)
+			srcX := lsAfter.GetProgram().GetSourceFile("/home/projects/TS/p1/src/x.ts")
+			assert.Assert(t, srcX != nil)
+			assert.Equal(t, srcX.Text(), "export const x = 2;")
+		})
+
+		t.Run("atomic save sequence with temp file reloads content", func(t *testing.T) {
+			t.Parallel()
+			files := maps.Clone(defaultFiles)
+			session, utils := projecttestutil.Setup(files)
+
+			session.DidOpenFile(context.Background(), "file:///home/projects/TS/p1/src/index.ts", 1, files["/home/projects/TS/p1/src/index.ts"].(string), lsproto.LanguageKindTypeScript)
+
+			lsBefore, err := session.GetLanguageService(context.Background(), "file:///home/projects/TS/p1/src/index.ts")
+			assert.NilError(t, err)
+			programBefore := lsBefore.GetProgram()
+
+			err = utils.FS().WriteFile("/home/projects/TS/p1/src/x.ts", `export const x = 42;`)
+			assert.NilError(t, err)
+
+			// Sequence sent by editors like VS Code on atomic save: tmp create -> target create -> tmp delete
+			session.DidChangeWatchedFiles(context.Background(), []*lsproto.FileEvent{
+				{
+					Type: lsproto.FileChangeTypeCreated,
+					Uri:  "file:///home/projects/TS/p1/src/x.ts.tmp",
+				},
+				{
+					Type: lsproto.FileChangeTypeCreated,
+					Uri:  "file:///home/projects/TS/p1/src/x.ts",
+				},
+				{
+					Type: lsproto.FileChangeTypeDeleted,
+					Uri:  "file:///home/projects/TS/p1/src/x.ts.tmp",
+				},
+			})
+
+			lsAfter, err := session.GetLanguageService(context.Background(), "file:///home/projects/TS/p1/src/index.ts")
+			assert.NilError(t, err)
+			assert.Check(t, lsAfter.GetProgram() != programBefore)
+			srcX := lsAfter.GetProgram().GetSourceFile("/home/projects/TS/p1/src/x.ts")
+			assert.Assert(t, srcX != nil)
+			assert.Equal(t, srcX.Text(), "export const x = 42;")
+		})
+
 		t.Run("change program file not in tsconfig root files", func(t *testing.T) {
 			t.Parallel()
 			for _, workspaceDir := range []string{"/", "/home/projects/TS/p1", "/somewhere/else/entirely"} {
@@ -656,7 +783,7 @@ func TestSession(t *testing.T) {
 					}
 
 					session, utils := projecttestutil.SetupWithOptions(files, &project.SessionOptions{
-						CurrentDirectory:   workspaceDir,
+						CurrentDirectory:   tspath.RootedDirectoryPathFromNormalized(workspaceDir),
 						DefaultLibraryPath: bundled.LibPath(),
 						TypingsLocation:    projecttestutil.TestTypingsLocation,
 						PositionEncoding:   lsproto.PositionEncodingKindUTF8,
@@ -669,7 +796,7 @@ func TestSession(t *testing.T) {
 					programBefore := lsBefore.GetProgram()
 					session.WaitForBackgroundTasks()
 
-					assert.Check(t, utils.WatchesFile("/home/projects/ts/x.ts"))
+					assert.Check(t, utils.WatchesFile("/home/projects/TS/x.ts"))
 
 					err = utils.FS().WriteFile("/home/projects/TS/x.ts", `export const x = 2;`)
 					assert.NilError(t, err)
@@ -1379,6 +1506,81 @@ export const value = content;`,
 			assert.Check(t, slices.Contains(program.CommandLine().ParsedConfig.FileNames, "/home/projects/TS/p1/src/linked/utils.ts"))
 			assert.Check(t, slices.Contains(program.CommandLine().ParsedConfig.FileNames, "/home/projects/TS/p1/src/linked/helpers.ts"))
 		})
+
+		t.Run("skips irrelevant extensions", func(t *testing.T) {
+			t.Parallel()
+			files := map[string]any{
+				"/home/projects/TS/p1/tsconfig.json": `{
+					"compilerOptions": {},
+					"include": ["src"]
+				}`,
+				"/home/projects/TS/p1/src/index.ts": `export const x = 1;`,
+			}
+			session, utils := projecttestutil.Setup(files)
+
+			session.DidOpenFile(context.Background(), "file:///home/projects/TS/p1/src/index.ts", 1, files["/home/projects/TS/p1/src/index.ts"].(string), lsproto.LanguageKindTypeScript)
+			session.WaitForBackgroundTasks()
+
+			baselineRefreshCount := len(utils.Client().RefreshDiagnosticsCalls())
+
+			// Scenario A: irrelevant .svg
+			session.DidChangeWatchedFiles(context.Background(), []*lsproto.FileEvent{
+				{Type: lsproto.FileChangeTypeCreated, Uri: "file:///home/projects/TS/p1/icon.svg"},
+			})
+			session.WaitForBackgroundTasks()
+			refreshCount := len(utils.Client().RefreshDiagnosticsCalls())
+			assert.Equal(t, refreshCount, baselineRefreshCount, "irrelevant .svg should not trigger refresh")
+
+			// Scenario B: relevant .ts
+			session.DidChangeWatchedFiles(context.Background(), []*lsproto.FileEvent{
+				{Type: lsproto.FileChangeTypeCreated, Uri: "file:///home/projects/TS/p1/src/new.ts"},
+			})
+			session.WaitForBackgroundTasks()
+			refreshCount = len(utils.Client().RefreshDiagnosticsCalls())
+			assert.Assert(t, refreshCount > baselineRefreshCount, "relevant .ts should trigger refresh")
+			baselineRefreshCount = refreshCount
+
+			// Scenario C: tsconfig.json
+			session.DidChangeWatchedFiles(context.Background(), []*lsproto.FileEvent{
+				{Type: lsproto.FileChangeTypeChanged, Uri: "file:///home/projects/TS/p1/tsconfig.json"},
+			})
+			session.WaitForBackgroundTasks()
+			refreshCount = len(utils.Client().RefreshDiagnosticsCalls())
+			assert.Assert(t, refreshCount > baselineRefreshCount, "tsconfig.json should trigger refresh")
+			baselineRefreshCount = refreshCount
+
+			// Scenario D: directory creation (no extension)
+			mapFS := utils.FsFromFileMap().FSys().(*vfstest.MapFS)
+			assert.NilError(t, mapFS.MkdirAll("home/projects/TS/p1/node_modules/@types", fs.ModePerm))
+			session.DidChangeWatchedFiles(context.Background(), []*lsproto.FileEvent{
+				{Type: lsproto.FileChangeTypeCreated, Uri: "file:///home/projects/TS/p1/node_modules/@types"},
+			})
+			session.WaitForBackgroundTasks()
+			refreshCount = len(utils.Client().RefreshDiagnosticsCalls())
+			assert.Assert(t, refreshCount > baselineRefreshCount, "directory change should trigger refresh")
+			baselineRefreshCount = refreshCount
+
+			// Scenario E: mixed batch
+			session.DidChangeWatchedFiles(context.Background(), []*lsproto.FileEvent{
+				{Type: lsproto.FileChangeTypeCreated, Uri: "file:///home/projects/TS/p1/icon.png"},
+				{Type: lsproto.FileChangeTypeChanged, Uri: "file:///home/projects/TS/p1/src/index.ts"},
+			})
+			session.WaitForBackgroundTasks()
+			refreshCount = len(utils.Client().RefreshDiagnosticsCalls())
+			assert.Assert(t, refreshCount > baselineRefreshCount, "mixed batch with relevant file should trigger refresh")
+			baselineRefreshCount = refreshCount
+
+			// Scenario F: package install noise
+			session.DidChangeWatchedFiles(context.Background(), []*lsproto.FileEvent{
+				{Type: lsproto.FileChangeTypeCreated, Uri: "file:///home/projects/TS/p1/node_modules/pkg/LICENSE"},
+				{Type: lsproto.FileChangeTypeCreated, Uri: "file:///home/projects/TS/p1/README.md"},
+				{Type: lsproto.FileChangeTypeCreated, Uri: "file:///home/projects/TS/p1/LICENSE.txt"},
+				{Type: lsproto.FileChangeTypeCreated, Uri: "file:///home/projects/TS/p1/style.css"},
+			})
+			session.WaitForBackgroundTasks()
+			refreshCount = len(utils.Client().RefreshDiagnosticsCalls())
+			assert.Equal(t, refreshCount, baselineRefreshCount, "package install noise should not trigger refresh")
+		})
 	})
 
 	t.Run("refreshes code lenses and inlay hints when relevant user preferences change", func(t *testing.T) {
@@ -1395,8 +1597,8 @@ export const value = content;`,
 		session.Configure(lsutil.NewDefaultUserPreferences())
 		// Change user preferences for code lens and inlay hints.
 		newPrefs := session.Config()
-		newPrefs.CodeLens.ReferencesCodeLensEnabled = core.TSTrue
-		newPrefs.InlayHints.IncludeInlayFunctionLikeReturnTypeHints = core.TSTrue
+		newPrefs.CodeLensUserPreferences.ReferencesCodeLensEnabled = core.TSTrue
+		newPrefs.InlayHintsPreferences.IncludeInlayFunctionLikeReturnTypeHints = core.TSTrue
 
 		session.Configure(newPrefs)
 
@@ -1404,6 +1606,71 @@ export const value = content;`,
 		inlayHintsRefreshCalls := utils.Client().RefreshInlayHintsCalls()
 		assert.Equal(t, len(codeLensRefreshCalls), 1, "expected one RefreshCodeLens call after code lens preference change")
 		assert.Equal(t, len(inlayHintsRefreshCalls), 1, "expected one RefreshInlayHints call after inlay hints preference change")
+	})
+
+	t.Run("sets locale when configured", func(t *testing.T) {
+		t.Parallel()
+		session, utils := projecttestutil.Setup(map[string]any{})
+		prefs := lsutil.NewDefaultUserPreferences()
+		prefs.Locale = "fr"
+
+		session.Configure(prefs)
+
+		setLocaleCalls := utils.Client().SetLocaleCalls()
+		assert.Equal(t, len(setLocaleCalls), 1)
+		assert.Equal(t, setLocaleCalls[0].LocaleMoqParam, "fr")
+	})
+
+	t.Run("locale change invalidates programs", func(t *testing.T) {
+		t.Parallel()
+		files := map[string]any{
+			"/src/tsconfig.json": "{}",
+			"/src/index.ts":      "export const x = 1;",
+		}
+		session, _ := projecttestutil.Setup(files)
+		defer session.Close()
+		ctx := context.Background()
+		uri := lsproto.DocumentUri("file:///src/index.ts")
+		configPath := tspath.PathKey("/src/tsconfig.json")
+		session.DidOpenFile(ctx, uri, 1, files["/src/index.ts"].(string), lsproto.LanguageKindTypeScript)
+		_, err := session.GetLanguageService(ctx, uri)
+		assert.NilError(t, err)
+		initialProgram := session.Snapshot().ProjectCollection.ConfiguredProject(configPath).Program
+
+		preferences := session.Config()
+		preferences.CodeLensUserPreferences.ReferencesCodeLensEnabled = core.TSTrue
+		session.Configure(preferences)
+		_, err = session.GetLanguageService(ctx, uri)
+		assert.NilError(t, err)
+		programAfterCodeLensChange := session.Snapshot().ProjectCollection.ConfiguredProject(configPath).Program
+		assert.Equal(t, programAfterCodeLensChange, initialProgram)
+
+		preferences.Locale = "fr"
+		session.Configure(preferences)
+		_, err = session.GetLanguageService(ctx, uri)
+		assert.NilError(t, err)
+		programAfterLocaleChange := session.Snapshot().ProjectCollection.ConfiguredProject(configPath).Program
+		assert.Assert(t, programAfterLocaleChange != initialProgram)
+	})
+
+	t.Run("adds locale to background contexts", func(t *testing.T) {
+		t.Parallel()
+		session, utils := projecttestutil.Setup(map[string]any{})
+		fr, ok := locale.Parse("fr")
+		assert.Assert(t, ok)
+		utils.Client().GetLocaleFunc = func() locale.Locale {
+			return fr
+		}
+		utils.Client().RefreshCodeLensFunc = func(ctx context.Context) error {
+			assert.Equal(t, locale.FromContext(ctx), fr)
+			return nil
+		}
+		prefs := lsutil.NewDefaultUserPreferences()
+		prefs.CodeLensUserPreferences.ReferencesCodeLensEnabled = core.TSTrue
+
+		session.Configure(prefs)
+
+		assert.Equal(t, len(utils.Client().RefreshCodeLensCalls()), 1)
 	})
 
 	t.Run("schedules diagnostics refresh when reportStyleChecksAsWarnings changes", func(t *testing.T) {
@@ -1456,7 +1723,7 @@ export const value = content;`,
 		session.Configure(lsutil.ParseUserPreferences(map[string]any{"js/ts": configMap1}))
 		actualConfig1 := session.Config()
 		expectedPrefs1 := lsutil.NewDefaultUserPreferences()
-		expectedPrefs1.UseAliasesForRename = core.TSTrue
+		expectedPrefs1.ProvidePrefixAndSuffixTextForRename = core.TSTrue
 		expectedPrefs1.QuotePreference = lsutil.QuotePreferenceSingle
 		expectedPrefs1.OrganizeImportsSort = lsutil.OrganizeImportsSortOrdinalIgnoreCase
 
@@ -1474,7 +1741,7 @@ export const value = content;`,
 		session.Configure(lsutil.ParseUserPreferences(map[string]any{"js/ts": configMap2}))
 		actualConfig2 := session.Config()
 		expectedPrefs2 := lsutil.NewDefaultUserPreferences()
-		expectedPrefs2.UseAliasesForRename = core.TSFalse
+		expectedPrefs2.ProvidePrefixAndSuffixTextForRename = core.TSFalse
 		expectedPrefs2.QuotePreference = lsutil.QuotePreferenceDouble
 		expectedPrefs2.OrganizeImportsSort = lsutil.OrganizeImportsSortOrdinal
 
@@ -1562,7 +1829,7 @@ export const value = content;`,
 		jsURI := lsproto.DocumentUri("file:///home/projects/TS/p1/app.js")
 		defaultProject := snapshot.GetDefaultProject(jsURI)
 		assert.Assert(t, defaultProject != nil, "JS file should have a default project")
-		assert.Equal(t, defaultProject.Name(), "/home/projects/TS/p1/jsconfig.json", "JS file should belong to jsconfig.json project, not tsconfig.json")
+		assert.Equal(t, defaultProject.ConfigFileName().AsString(), "/home/projects/TS/p1/jsconfig.json", "JS file should belong to jsconfig.json project, not tsconfig.json")
 
 		// Open the TS file - it should be assigned to tsconfig.json project
 		session.DidOpenFile(context.Background(), "file:///home/projects/TS/p1/index.ts", 1, files["/home/projects/TS/p1/index.ts"].(string), lsproto.LanguageKindTypeScript)
@@ -1571,6 +1838,39 @@ export const value = content;`,
 		tsURI := lsproto.DocumentUri("file:///home/projects/TS/p1/index.ts")
 		defaultTSProject := snapshot.GetDefaultProject(tsURI)
 		assert.Assert(t, defaultTSProject != nil, "TS file should have a default project")
-		assert.Equal(t, defaultTSProject.Name(), "/home/projects/TS/p1/tsconfig.json", "TS file should belong to tsconfig.json project")
+		assert.Equal(t, defaultTSProject.ConfigFileName().AsString(), "/home/projects/TS/p1/tsconfig.json", "TS file should belong to tsconfig.json project")
+	})
+}
+
+// TestSessionCloseDoesNotBlockOnIdleCacheCleanTimer guards against a
+// regression where the idle disk cache clean timer was never stored on the
+// session, so Close could never find and cancel it, and would instead block
+// until the timer's full delay elapsed.
+func TestSessionCloseDoesNotBlockOnIdleCacheCleanTimer(t *testing.T) {
+	t.Parallel()
+	if !bundled.Embedded {
+		t.Skip("bundled files are not embedded")
+	}
+
+	files := map[string]any{
+		"/home/projects/TS/p1/tsconfig.json": `{
+			"compilerOptions": { "noLib": true }
+		}`,
+		"/home/projects/TS/p1/src/index.ts": `export const x = 1;`,
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		session, _ := projecttestutil.Setup(files)
+
+		// DidOpenFile schedules the idle cache clean timer.
+		session.DidOpenFile(context.Background(), "file:///home/projects/TS/p1/src/index.ts", 1, files["/home/projects/TS/p1/src/index.ts"].(string), lsproto.LanguageKindTypeScript)
+		synctest.Wait()
+
+		start := time.Now()
+		session.Close()
+		// Close must return without needing the fake clock to advance past
+		// the idle cache clean delay; if it does, the timer leaked.
+		elapsed := time.Since(start)
+		assert.Assert(t, elapsed < 5*time.Second, "Close took %v, want well under the idle cache clean delay", elapsed)
 	})
 }

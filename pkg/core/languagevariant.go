@@ -1,7 +1,6 @@
 package core
 
-//go:generate go run golang.org/x/tools/cmd/stringer@latest -type=LanguageVariant -output=languagevariant_stringer_generated.go
-//go:generate npx dprint fmt languagevariant_stringer_generated.go
+//go:generate npx hereby generate:languagevariant
 
 type LanguageVariant int32
 

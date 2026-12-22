@@ -1,4 +1,4 @@
-UseCaseSensitiveFileNames: true
+CaseSensitivity: true
 //// [/projects/a/a.ts] *new* 
 import {C} from "./c/fc";
 console.log(C)
@@ -180,7 +180,7 @@ Config File Names::
       "line": 0,
       "character": 13
     },
-    "newName": "?"
+    "newName": "RENAME_PLACEHOLDER"
   }
 }
 

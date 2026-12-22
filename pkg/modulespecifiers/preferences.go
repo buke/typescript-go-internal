@@ -11,8 +11,8 @@ import (
 
 // Program errors validate that `noEmit` or `emitDeclarationOnly` is also set,
 // so this function doesn't check them to avoid propagating errors.
-func shouldAllowImportingTsExtension(compilerOptions *core.CompilerOptions, fromFileName string) bool {
-	return compilerOptions.GetAllowImportingTsExtensions() || len(fromFileName) > 0 && tspath.IsDeclarationFileName(fromFileName)
+func shouldAllowImportingTsExtension(compilerOptions *core.CompilerOptions, fromFileName tspath.RootedFilePath) bool {
+	return compilerOptions.GetAllowImportingTsExtensions() || fromFileName.IsDeclarationFile()
 }
 
 func usesExtensionsOnImports(file SourceFileForSpecifierGeneration) bool {
@@ -174,7 +174,13 @@ func GetAllowedEndingsInPreferredOrder(
 	moduleResolution := compilerOptions.GetModuleResolutionKind()
 	moduleResolutionIsNodeNext := core.ModuleResolutionKindNode16 <= moduleResolution && moduleResolution <= core.ModuleResolutionKindNodeNext
 	allowImportingTsExtension := shouldAllowImportingTsExtension(compilerOptions, importingSourceFile.FileName())
-	if syntaxImpliedNodeFormat == core.ResolutionModeESM && moduleResolutionIsNodeNext {
+	// TypeScript uses `(syntaxImpliedNodeFormat ?? impliedNodeFormat)` here - fall back to the
+	// file's default resolution mode when no syntax-implied mode is given.
+	effectiveSyntaxMode := syntaxImpliedNodeFormat
+	if effectiveSyntaxMode == core.ResolutionModeNone {
+		effectiveSyntaxMode = resolutionMode
+	}
+	if effectiveSyntaxMode == core.ResolutionModeESM && moduleResolutionIsNodeNext {
 		if allowImportingTsExtension {
 			return []ModuleSpecifierEnding{ModuleSpecifierEndingTsExtension, ModuleSpecifierEndingJsExtension}
 		}

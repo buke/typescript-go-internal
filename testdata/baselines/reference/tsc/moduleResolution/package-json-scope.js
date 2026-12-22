@@ -28,7 +28,7 @@ export const x = 10;
     ],
 }
 
-tsgo -p src --explainFiles --extendedDiagnostics
+tsc -p src --explainFiles --extendedDiagnostics
 ExitStatus:: DiagnosticsPresent_OutputsGenerated
 Output::
 ======== Resolving module './fileB.mjs' from '/home/src/workspaces/project/src/fileA.ts'. ========
@@ -217,7 +217,10 @@ exports.x = 10;
               "messageArgs": [
                 ".mts",
                 "/home/src/workspaces/project/package.json"
-              ]
+              ],
+              "repopulateInfo": {
+                "kind": 1
+              }
             }
           ]
         }
@@ -243,7 +246,7 @@ Signatures::
 Edit [0]:: Delete package.json
 //// [/home/src/workspaces/project/package.json] *deleted*
 
-tsgo -p src --explainFiles --extendedDiagnostics
+tsc -p src --explainFiles --extendedDiagnostics
 ExitStatus:: DiagnosticsPresent_OutputsGenerated
 Output::
 ======== Resolving module './fileB.mjs' from '/home/src/workspaces/project/src/fileA.ts'. ========

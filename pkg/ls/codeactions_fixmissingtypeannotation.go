@@ -26,7 +26,7 @@ var isolatedDeclarationsFixErrorCodes = []int32{
 	diagnostics.Parameter_must_have_an_explicit_type_annotation_with_isolatedDeclarations.Code(),
 	diagnostics.Property_must_have_an_explicit_type_annotation_with_isolatedDeclarations.Code(),
 	diagnostics.Expression_type_can_t_be_inferred_with_isolatedDeclarations.Code(),
-	diagnostics.Binding_elements_can_t_be_exported_directly_with_isolatedDeclarations.Code(),
+	diagnostics.Binding_elements_with_initializers_can_t_be_exported_directly_with_isolatedDeclarations.Code(),
 	diagnostics.Computed_property_names_on_class_or_object_literals_cannot_be_inferred_with_isolatedDeclarations.Code(),
 	diagnostics.Computed_properties_must_be_number_or_string_literals_variables_or_dotted_expressions_with_isolatedDeclarations.Code(),
 	diagnostics.Enum_member_initializers_must_be_computable_without_references_to_external_symbols_with_isolatedDeclarations.Code(),
@@ -126,6 +126,8 @@ func getIsolatedDeclarationsCodeActions(ctx context.Context, fixContext *CodeFix
 }
 
 func getAllIsolatedDeclarationsCodeActions(ctx context.Context, fixContext *CodeFixContext) (*CombinedCodeActions, error) {
+	allDiags := getAllDiagnostics(ctx, fixContext.Program, fixContext.SourceFile)
+
 	ch, done := fixContext.Program.GetTypeCheckerForFile(ctx, fixContext.SourceFile)
 	defer done()
 
@@ -141,9 +143,8 @@ func getAllIsolatedDeclarationsCodeActions(ctx context.Context, fixContext *Code
 		typePrintMode: typePrintModeFull,
 	}
 
-	allDiags := getAllDiagnostics(ctx, fixContext.Program, fixContext.SourceFile)
 	for _, diag := range allDiags {
-		if containsErrorCode(isolatedDeclarationsFixErrorCodes, diag.Code()) {
+		if isFixableDiagnostic(diag, isolatedDeclarationsFixErrorCodes) {
 			span := core.NewTextRange(diag.Loc().Pos(), diag.Loc().End())
 			fixer.addTypeAnnotation(span)
 		}
@@ -153,8 +154,8 @@ func getAllIsolatedDeclarationsCodeActions(ctx context.Context, fixContext *Code
 		fixer.addSymbolToExistingImport(sym)
 	}
 
-	changes := changeTracker.GetChanges()
-	fileChanges := changes[fixContext.SourceFile.FileName()]
+	changes, _ := changeTracker.GetChanges()
+	fileChanges := changes[fixContext.SourceFile.OriginalFileName()]
 	if len(fileChanges) == 0 {
 		return nil, nil
 	}
@@ -192,8 +193,8 @@ func tryCodeAction(ctx context.Context, fixContext *CodeFixContext, ch *checker.
 		fixer.addSymbolToExistingImport(sym)
 	}
 
-	changes := changeTracker.GetChanges()
-	fileChanges := changes[fixContext.SourceFile.FileName()]
+	changes, _ := changeTracker.GetChanges()
+	fileChanges := changes[fixContext.SourceFile.OriginalFileName()]
 
 	// Add import edits if import adder has fixes
 	if importAdder != nil && importAdder.HasFixes() {
@@ -260,11 +261,11 @@ func (f *isolatedDeclarationsFixer) createNamespaceForExpandoProperties(expandoF
 
 	var newProperties []*ast.Node
 	for _, symbol := range elements {
-		if !scanner.IsIdentifierText(symbol.Name, core.LanguageVariantStandard) {
+		if !scanner.IsIdentifierText(symbol.Name(), core.LanguageVariantStandard) {
 			continue
 		}
 		// skip symbols that already have a variable declaration
-		if symbol.ValueDeclaration != nil && ast.IsVariableDeclaration(symbol.ValueDeclaration) {
+		if symbol.ValueDeclaration() != nil && ast.IsVariableDeclaration(symbol.ValueDeclaration()) {
 			continue
 		}
 
@@ -274,7 +275,7 @@ func (f *isolatedDeclarationsFixer) createNamespaceForExpandoProperties(expandoF
 			continue
 		}
 
-		varDecl := factory.NewVariableDeclaration(factory.NewIdentifier(symbol.Name), nil, typeNode, nil)
+		varDecl := factory.NewVariableDeclaration(factory.NewIdentifier(symbol.Name()), nil, typeNode, nil)
 		exportToken := factory.NewToken(ast.KindExportKeyword)
 		varDeclList := factory.NewVariableDeclarationList(factory.NewNodeList([]*ast.Node{varDecl}), ast.NodeFlagsNone)
 		varStmt := factory.NewVariableStatement(factory.NewModifierList([]*ast.Node{exportToken}), varDeclList)
@@ -295,6 +296,7 @@ func (f *isolatedDeclarationsFixer) createNamespaceForExpandoProperties(expandoF
 		factory.NewModifierList(modifiers),
 		ast.KindNamespaceKeyword,
 		factory.NewIdentifier(funcDecl.Name().Text()),
+		nil, /*attributes*/
 		factory.NewModuleBlock(factory.NewNodeList(newProperties)),
 	)
 	// Set the flags for namespace
@@ -521,7 +523,7 @@ func findExpandoFunction(ch *checker.Checker, node *ast.Node) *ast.Node {
 	properties := ch.GetPropertiesOfType(targetType)
 	found := false
 	for _, p := range properties {
-		if p.ValueDeclaration == expandoDeclaration || p.ValueDeclaration == expandoDeclaration.Parent {
+		if p.ValueDeclaration() == expandoDeclaration || p.ValueDeclaration() == expandoDeclaration.Parent {
 			found = true
 			break
 		}
@@ -531,11 +533,11 @@ func findExpandoFunction(ch *checker.Checker, node *ast.Node) *ast.Node {
 	}
 
 	symbol := targetType.Symbol()
-	if symbol == nil || symbol.ValueDeclaration == nil {
+	if symbol == nil || symbol.ValueDeclaration() == nil {
 		return nil
 	}
 
-	fn := symbol.ValueDeclaration
+	fn := symbol.ValueDeclaration()
 	if (ast.IsFunctionExpression(fn) || ast.IsArrowFunction(fn)) && ast.IsVariableDeclaration(fn.Parent) {
 		return fn.Parent
 	}
@@ -757,9 +759,13 @@ func (f *isolatedDeclarationsFixer) extractBindingElements(
 				*newNodes = append(*newNodes, compVarStmt)
 				accessExpr = factory.NewElementAccessExpression(baseExpr, nil, identifierForComputedProperty.AsNode(), ast.NodeFlagsNone)
 			} else if be.PropertyName != nil {
-				// Use property name text (handles identifiers, string literals, numeric literals)
 				propText := be.PropertyName.Text()
-				accessExpr = factory.NewPropertyAccessExpression(baseExpr, nil, factory.NewIdentifier(propText), ast.NodeFlagsNone)
+				if ast.IsIdentifier(be.PropertyName) || scanner.IsIdentifierText(propText, core.LanguageVariantStandard) {
+					accessExpr = factory.NewPropertyAccessExpression(baseExpr, nil, factory.NewIdentifier(propText), ast.NodeFlagsNone)
+				} else {
+					// String and numeric literal names that aren't identifiers need an element access.
+					accessExpr = factory.NewElementAccessExpression(baseExpr, nil, factory.DeepCloneNode(be.PropertyName), ast.NodeFlagsNone)
+				}
 			} else if ast.IsIdentifier(name) {
 				accessExpr = factory.NewPropertyAccessExpression(baseExpr, nil, factory.NewIdentifier(name.Text()), ast.NodeFlagsNone)
 			} else {
@@ -933,7 +939,7 @@ func (f *isolatedDeclarationsFixer) getExtraFlags(node *ast.Node, t *checker.Typ
 // createTypeOfFromEntityNameExpression creates a `typeof X` type query node.
 func (f *isolatedDeclarationsFixer) createTypeOfFromEntityNameExpression(node *ast.Node) *ast.TypeNode {
 	return f.changeTracker.NodeFactory.NewTypeQueryNode(
-		f.changeTracker.NodeFactory.DeepCloneNode(node), nil,
+		printer.CreateEntityNameFromExpression(f.changeTracker.NodeFactory, node), nil,
 	)
 }
 
@@ -1247,7 +1253,7 @@ func typeParamHasDefault(tp *checker.Type) bool {
 	if sym == nil {
 		return false
 	}
-	for _, decl := range sym.Declarations {
+	for _, decl := range sym.Declarations() {
 		if ast.IsTypeParameterDeclaration(decl) && decl.AsTypeParameterDeclaration().DefaultType != nil {
 			return true
 		}
@@ -1377,13 +1383,13 @@ func getIdentifierNameForNode(node *ast.Node) string {
 // addSymbolToExistingImport finds the existing import declaration for the symbol's module
 // and adds the symbol name to the named imports.
 func (f *isolatedDeclarationsFixer) addSymbolToExistingImport(sym *ast.Symbol) {
-	if sym == nil || sym.Parent == nil {
+	if sym == nil || sym.Parent() == nil {
 		return
 	}
 
 	// Find the module specifier for this symbol
-	moduleSymbol := sym.Parent
-	symbolName := sym.Name
+	moduleSymbol := sym.Parent()
+	symbolName := sym.Name()
 
 	// Walk the source file's import declarations to find the one importing from the same module
 	for _, stmt := range f.sourceFile.Statements.Nodes {

@@ -2,6 +2,7 @@ package lsp_test
 
 import (
 	"bufio"
+	"context"
 	"flag"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"github.com/buke/typescript-go-internal/v7/pkg/lsp"
 	"github.com/buke/typescript-go-internal/v7/pkg/lsp/lsproto"
 	"github.com/buke/typescript-go-internal/v7/pkg/testutil/lsptestutil"
+	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 	"github.com/buke/typescript-go-internal/v7/pkg/vfs/osvfs"
 )
 
@@ -45,19 +47,20 @@ func TestReplay(t *testing.T) {
 	if testDir == nil || *testDir == "" {
 		t.Fatal("testDir must be specified")
 	}
-	testDirUri := lsconv.FileNameToDocumentURI(*testDir)
+	testDirUri := lsconv.FileNameToDocumentURI(tspath.RootedFilePathFromAbsolute(*testDir))
 
 	fs := bundled.WrapFS(osvfs.FS())
 	defaultLibraryPath := bundled.LibPath()
 	typingsLocation := osvfs.GetGlobalTypingsCacheLocation()
+	cwd := tspath.RootedDirectoryPathFromAbsolute(core.Must(os.Getwd()))
 	serverOpts := lsp.ServerOptions{
 		Err:                os.Stderr,
-		Cwd:                core.Must(os.Getwd()),
+		Cwd:                cwd,
 		FS:                 fs,
 		DefaultLibraryPath: defaultLibraryPath,
 		TypingsLocation:    typingsLocation,
-		NpmInstall: func(cwd string, args []string) ([]byte, error) {
-			cmd := exec.Command("npm", args...)
+		NpmInstall: func(ctx context.Context, cwd string, args []string) ([]byte, error) {
+			cmd := exec.CommandContext(ctx, "npm", args...)
 			cmd.Dir = cwd
 			return cmd.Output()
 		},

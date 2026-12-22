@@ -11,8 +11,8 @@ const a = "hello
     }
 }
 
-tsgo --noEmit
-ExitStatus:: DiagnosticsPresent_OutputsSkipped
+tsc --noEmit
+ExitStatus:: DiagnosticsPresent_OutputsGenerated
 Output::
 [96ma.ts[0m:[93m1[0m:[93m17[0m - [91merror[0m[90m TS1002: [0mUnterminated string literal.
 
@@ -22,7 +22,7 @@ Output::
 
 Found 1 error in a.ts[90m:1[0m
 
-//// [/home/src/tslibs/TS/Lib/lib.es2025.full.d.ts] *Lib*
+//// [/home/src/tslibs/TS/Lib/lib.es2026.full.d.ts] *Lib*
 /// <reference no-default-lib="true"/>
 interface Boolean {}
 interface Function {}
@@ -50,8 +50,8 @@ declare const console: { log(msg: any): void; };
 
 Edit [0]:: no change
 
-tsgo --noEmit
-ExitStatus:: DiagnosticsPresent_OutputsSkipped
+tsc --noEmit
+ExitStatus:: DiagnosticsPresent_OutputsGenerated
 Output::
 [96ma.ts[0m:[93m1[0m:[93m17[0m - [91merror[0m[90m TS1002: [0mUnterminated string literal.
 
@@ -68,7 +68,7 @@ Edit [1]:: Fix error
 //// [/home/src/projects/project/a.ts] *modified* 
 const a = "hello";
 
-tsgo --noEmit
+tsc --noEmit
 ExitStatus:: Success
 Output::
 
@@ -76,7 +76,7 @@ Output::
 
 Edit [2]:: no change
 
-tsgo --noEmit
+tsc --noEmit
 ExitStatus:: Success
 Output::
 
@@ -84,7 +84,7 @@ Output::
 
 Edit [3]:: Emit after fixing error
 
-tsgo 
+tsc 
 ExitStatus:: Success
 Output::
 //// [/home/src/projects/project/a.js] *new* 
@@ -96,7 +96,7 @@ const a = "hello";
 
 Edit [4]:: no change
 
-tsgo --noEmit
+tsc --noEmit
 ExitStatus:: Success
 Output::
 
@@ -106,8 +106,8 @@ Edit [5]:: Introduce error
 //// [/home/src/projects/project/a.ts] *modified* 
 const a = "hello
 
-tsgo --noEmit
-ExitStatus:: DiagnosticsPresent_OutputsSkipped
+tsc --noEmit
+ExitStatus:: DiagnosticsPresent_OutputsGenerated
 Output::
 [96ma.ts[0m:[93m1[0m:[93m17[0m - [91merror[0m[90m TS1002: [0mUnterminated string literal.
 
@@ -122,7 +122,7 @@ Found 1 error in a.ts[90m:1[0m
 
 Edit [6]:: Emit when error
 
-tsgo 
+tsc 
 ExitStatus:: DiagnosticsPresent_OutputsGenerated
 Output::
 [96ma.ts[0m:[93m1[0m:[93m17[0m - [91merror[0m[90m TS1002: [0mUnterminated string literal.
@@ -142,8 +142,8 @@ const a = "hello;
 
 Edit [7]:: no change
 
-tsgo --noEmit
-ExitStatus:: DiagnosticsPresent_OutputsSkipped
+tsc --noEmit
+ExitStatus:: DiagnosticsPresent_OutputsGenerated
 Output::
 [96ma.ts[0m:[93m1[0m:[93m17[0m - [91merror[0m[90m TS1002: [0mUnterminated string literal.
 

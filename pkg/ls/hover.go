@@ -11,10 +11,12 @@ import (
 	"github.com/buke/typescript-go-internal/v7/pkg/checker"
 	"github.com/buke/typescript-go-internal/v7/pkg/collections"
 	"github.com/buke/typescript-go-internal/v7/pkg/core"
+	"github.com/buke/typescript-go-internal/v7/pkg/ls/lsutil"
 	"github.com/buke/typescript-go-internal/v7/pkg/lsp/lsproto"
 	"github.com/buke/typescript-go-internal/v7/pkg/nodebuilder"
 	"github.com/buke/typescript-go-internal/v7/pkg/printer"
 	"github.com/buke/typescript-go-internal/v7/pkg/scanner"
+	"github.com/buke/typescript-go-internal/v7/pkg/spanmap"
 )
 
 const (
@@ -32,80 +34,201 @@ func (l *LanguageService) ProvideHover(ctx context.Context, params *lsproto.Hove
 	}
 
 	program, file := l.getProgramAndFile(params.TextDocument.Uri)
-	position := int(l.converters.LineAndCharacterToPosition(file, params.Position))
-	node := astnav.GetTouchingPropertyName(file, position)
-	if ast.IsSourceFile(node) || ast.IsPropertyAccessOrQualifiedName(node) && isInComment(file, position, node) == nil {
-		// Avoid giving quickInfo for the sourceFile as a whole or inside the comment of a/**/.b
-		return lsproto.HoverOrNull{}, nil
-	}
-	c, done := program.GetTypeCheckerForFile(ctx, file)
-	defer done()
-	rangeNode := getNodeForQuickInfo(node)
-	symbol := getSymbolAtLocationForQuickInfo(c, rangeNode)
+	positions := l.converters.FromLSPPositionForSourceFile(file, params.Position, spanmap.FeatureHover)
+	var hovers []*lsproto.Hover
+	for _, projection := range positions {
+		if !projection.Fidelity.IsSingleSegment() {
+			continue
+		}
+		file = projection.Script
+		position := int(projection.Position)
+		node := astnav.GetTouchingPropertyName(file, position)
+		if ast.IsSourceFile(node) || ast.IsPropertyAccessOrQualifiedName(node) && isInComment(file, position, node) == nil {
+			// Avoid giving quickInfo for the sourceFile as a whole or inside the comment of a/**/.b
+			continue
+		}
+		c, done := program.GetTypeCheckerForFile(ctx, file)
+		rangeNode := getNodeForQuickInfo(node)
+		symbol := getSymbolAtLocationForQuickInfo(c, rangeNode)
 
-	// Always create VerbosityContext for hover so that canExpandSymbol can signal
-	// canIncreaseVerbosity even at Level 0. The nodebuilder also detects expandable
-	// types at Level 0 via shouldExpandType (maxExpansionDepth = 0).
-	maxTruncLen := l.UserPreferences().MaximumHoverLength
-	if maxTruncLen <= 0 {
-		maxTruncLen = 500
-	}
-	vc := &checker.VerbosityContext{
-		Level:               verbosityLevel,
-		MaxTruncationLength: maxTruncLen,
-	}
+		// Always create VerbosityContext for hover so that canExpandSymbol can signal
+		// canIncreaseVerbosity even at Level 0. The nodebuilder also detects expandable
+		// types at Level 0 via shouldExpandType (maxExpansionDepth = 0).
+		maxTruncLen := l.UserPreferences().MaximumHoverLength
+		if maxTruncLen <= 0 {
+			maxTruncLen = 500
+		}
+		vc := &checker.VerbosityContext{
+			Level:               verbosityLevel,
+			MaxTruncationLength: maxTruncLen,
+		}
 
-	quickInfo, documentation := l.getQuickInfoAndDocumentationForSymbol(c, symbol, rangeNode, contentFormat, vc)
-	if quickInfo == "" {
-		return lsproto.HoverOrNull{}, nil
-	}
-	hoverRange := l.getLspRangeOfNode(rangeNode, nil, nil)
+		vsCapability := caps.VSSupportsVisualStudioExtensions
+		quickInfo, documentation, vsDocumentation, quickInfoRuns := l.getQuickInfoAndDocumentationForSymbol(c, symbol, rangeNode, contentFormat, vc, vsCapability)
+		if quickInfo == "" {
+			done()
+			continue
+		}
+		rangeFile := ast.GetSourceFileOfNode(rangeNode)
+		textRange := getRangeOfNode(rangeNode, rangeFile, nil /*endNode*/)
+		hoverRange, hoverFidelity := l.converters.ToLSPRangeForFeature(rangeFile, textRange, spanmap.FeatureHover)
 
-	var content string
-	if contentFormat == lsproto.MarkupKindMarkdown {
-		content = formatQuickInfo(quickInfo) + documentation
-	} else {
-		content = quickInfo + documentation
-	}
+		var content string
+		if contentFormat == lsproto.MarkupKindMarkdown {
+			content = formatQuickInfo(quickInfo) + documentation
+		} else {
+			content = quickInfo + documentation
+		}
 
-	hover := &lsproto.Hover{
-		Contents: lsproto.MarkupContentOrStringOrMarkedStringWithLanguageOrMarkedStrings{
-			MarkupContent: &lsproto.MarkupContent{
-				Kind:  contentFormat,
-				Value: content,
+		hover := &lsproto.Hover{
+			Contents: lsproto.MarkupContentOrStringOrMarkedStringWithLanguageOrMarkedStrings{
+				MarkupContent: &lsproto.MarkupContent{
+					Kind:  contentFormat,
+					Value: content,
+				},
 			},
-		},
-		Range: &hoverRange,
+		}
+		if hoverFidelity.IsSingleSegment() {
+			hover.Range = &hoverRange
+		}
+
+		if caps.Experimental.HoverVerbosityLevel {
+			hover.CanIncreaseVerbosity = vc.CanIncreaseVerbosity && !vc.Truncated
+		}
+
+		// Clients that support Visual Studio extensions (e.g. VS itself, when Corsa/Native TS Preview is
+		// enabled) render `_vs_rawContent` in place of `contents`. Without it, VS shows plain markdown
+		// with no symbol icon and no syntax coloring, unlike the legacy TSServer-backed hover path.
+		if vsCapability && len(quickInfoRuns) > 0 {
+			kind := lsutil.ScriptElementKindKeyword
+			var modifiers lsutil.ScriptElementKindModifier
+			if symbol != nil {
+				// Resolve aliases to their target before computing the icon kind, so e.g. `import { x }`
+				// shows the icon for whatever `x` actually is (const, function, ...) rather than a
+				// generic alias icon. GetSymbolModifiers already accounts for the alias target itself.
+				iconSymbol := symbol
+				if symbol.Flags()&ast.SymbolFlagsAlias != 0 {
+					if resolved := c.GetAliasedSymbol(symbol); resolved != nil && resolved != symbol {
+						iconSymbol = resolved
+					}
+				}
+				kind = lsutil.GetSymbolKind(c, iconSymbol, rangeNode)
+				modifiers = lsutil.GetSymbolModifiers(c, symbol)
+			}
+			imageId := getVSHoverImageId(kind, modifiers)
+			var documentationRuns []*lsproto.VSClassifiedTextRun
+			if docText := strings.TrimLeft(vsDocumentation, "\n"); docText != "" {
+				documentationRuns = []*lsproto.VSClassifiedTextRun{{ClassificationTypeName: string(lsproto.ClassificationTypeNameText), Text: docText}}
+			}
+			hover.VSRawContent = buildVSHoverRawContent(imageId, quickInfoRuns, documentationRuns)
+		}
+
+		done()
+		hovers = append(hovers, hover)
+	}
+	if len(hovers) == 0 {
+		return lsproto.HoverOrNull{}, nil
+	}
+	if len(hovers) == 1 {
+		return lsproto.HoverOrNull{Hover: hovers[0]}, nil
 	}
 
-	if caps.Experimental.HoverVerbosityLevel {
-		hover.CanIncreaseVerbosity = vc.CanIncreaseVerbosity && !vc.Truncated
+	combined := hovers[0]
+	contents := make([]string, 0, len(hovers))
+	seenContents := collections.Set[string]{}
+	var rawContents []lsproto.VSImageElementOrClassifiedTextElementOrContainerElement
+	commonRange := combined.Range
+	for _, hover := range hovers {
+		content := strings.TrimRight(hover.Contents.MarkupContent.Value, "\n")
+		if seenContents.AddIfAbsent(content) {
+			contents = append(contents, content)
+			if hover.VSRawContent != nil {
+				rawContents = append(rawContents, lsproto.VSImageElementOrClassifiedTextElementOrContainerElement{ContainerElement: hover.VSRawContent})
+			}
+		}
+		combined.CanIncreaseVerbosity = combined.CanIncreaseVerbosity || hover.CanIncreaseVerbosity
+		if commonRange == nil || hover.Range == nil || *commonRange != *hover.Range {
+			commonRange = nil
+		}
 	}
-
-	return lsproto.HoverOrNull{Hover: hover}, nil
+	separator := "\n\n"
+	if contentFormat == lsproto.MarkupKindMarkdown {
+		separator = "\n\n---\n\n"
+	}
+	combined.Contents.MarkupContent.Value = strings.Join(contents, separator)
+	combined.Range = commonRange
+	switch len(rawContents) {
+	case 0:
+		combined.VSRawContent = nil
+	case 1:
+		combined.VSRawContent = rawContents[0].ContainerElement
+	default:
+		combined.VSRawContent = &lsproto.VSContainerElement{
+			Style:    lsproto.VSContainerElementStyleStacked,
+			Elements: rawContents,
+		}
+	}
+	return lsproto.HoverOrNull{Hover: combined}, nil
 }
 
-func (l *LanguageService) getQuickInfoAndDocumentationForSymbol(c *checker.Checker, symbol *ast.Symbol, node *ast.Node, contentFormat lsproto.MarkupKind, vc *checker.VerbosityContext) (string, string) {
-	info := getQuickInfoAndDeclarationAtLocation(c, symbol, node, vc, false /*vsCapability*/, getMeaningFromLocation(node))
+func (l *LanguageService) getQuickInfoAndDocumentationForSymbol(c *checker.Checker, symbol *ast.Symbol, node *ast.Node, contentFormat lsproto.MarkupKind, vc *checker.VerbosityContext, vsCapability bool) (string, string, string, []*lsproto.VSClassifiedTextRun) {
+	info := getQuickInfoAndDeclarationAtLocation(c, symbol, node, vc, vsCapability, getMeaningFromLocation(node))
 	quickInfo := info.displayParts.String()
 	if quickInfo == "" {
-		return "", ""
+		return "", "", "", nil
+	}
+	quickInfoRuns := info.displayParts.GetRuns()
+
+	documentation := getDocumentationForSymbol(l.documentationLocationMapper(spanmap.FeatureHover), c, symbol, node, info.declaration, contentFormat, false /*commentOnly*/)
+
+	// VS's rich hover (_vs_rawContent) renders documentation as plain colorized text with no Markdown
+	// parser, so it can't use the tag section (@param/@returns/@example/@see, etc.) that
+	// getDocumentationFromDeclaration renders with '*@tag*' bolding and ```-fenced @example blocks --
+	// those would show up as literal asterisks/backticks. This also matches the legacy TSServer-backed
+	// VS hover (TypeScript-VS's HoverService.cs), which only ever surfaced the JSDoc summary
+	// (TSServer's quickinfo `documentation`) and never included the tag section at all (TSServer
+	// exposes tags via a separate `tags` field that legacy VS hover never read). So request
+	// comment-only, plain-text documentation for the VS path instead of reusing `documentation`.
+	var vsDocumentation string
+	if vsCapability {
+		vsDocumentation = getDocumentationForSymbol(l.documentationLocationMapper(spanmap.FeatureHover), c, symbol, node, info.declaration, lsproto.MarkupKindPlainText, true /*commentOnly*/)
 	}
 
-	documentation := l.documentationFromSignature(c, symbol, getCallOrNewExpression(node), node, contentFormat, false /*commentOnly*/)
-	if documentation != "" {
-		return quickInfo, documentation
-	}
-
-	documentation = l.getDocumentationFromDeclaration(c, symbol, info.declaration, node, contentFormat, false /*commentOnly*/)
-	if documentation != "" {
-		return quickInfo, documentation
-	}
-
-	return quickInfo, l.documentationFromAlias(c, symbol, node, contentFormat)
+	return quickInfo, documentation, vsDocumentation, quickInfoRuns
 }
 
-func (l *LanguageService) documentationFromSignature(c *checker.Checker, symbol *ast.Symbol, node *ast.Node, location *ast.Node, contentFormat lsproto.MarkupKind, commentOnly bool) string {
+type documentationLocationMapper func(*ast.SourceFile, core.TextRange) (lsproto.Location, spanmap.Fidelity)
+
+func (l *LanguageService) documentationLocationMapper(feature spanmap.Feature) documentationLocationMapper {
+	return func(file *ast.SourceFile, fileRange core.TextRange) (lsproto.Location, spanmap.Fidelity) {
+		return l.sourceFileRangeToLSPLocationForFeature(file, fileRange, feature)
+	}
+}
+
+// getDocumentationForSymbol tries each documentation source in turn (call-signature documentation,
+// declaration JSDoc, root-symbol JSDoc, alias target JSDoc) and returns the first non-empty result,
+// formatted for contentFormat. commentOnly restricts the result to the JSDoc summary, excluding the
+// @tag section.
+func getDocumentationForSymbol(getMappedLocation documentationLocationMapper, c *checker.Checker, symbol *ast.Symbol, node *ast.Node, declaration *ast.Node, contentFormat lsproto.MarkupKind, commentOnly bool) string {
+	documentation := documentationFromSignature(getMappedLocation, c, symbol, getCallOrNewExpression(node), node, contentFormat, commentOnly)
+	if documentation != "" {
+		return documentation
+	}
+
+	documentation = documentationFromRootSymbols(getMappedLocation, c, symbol, node, contentFormat, commentOnly)
+	if documentation != "" {
+		return documentation
+	}
+
+	documentation = getDocumentationFromDeclaration(getMappedLocation, c, symbol, declaration, node, contentFormat, commentOnly)
+	if documentation != "" {
+		return documentation
+	}
+
+	return documentationFromAlias(getMappedLocation, c, symbol, node, contentFormat, commentOnly)
+}
+
+func documentationFromSignature(getMappedLocation documentationLocationMapper, c *checker.Checker, symbol *ast.Symbol, node *ast.Node, location *ast.Node, contentFormat lsproto.MarkupKind, commentOnly bool) string {
 	if node == nil {
 		return ""
 	}
@@ -118,13 +241,13 @@ func (l *LanguageService) documentationFromSignature(c *checker.Checker, symbol 
 		return ""
 	}
 	if ast.IsCallSignatureDeclaration(declaration) || ast.IsConstructSignatureDeclaration(declaration) {
-		return l.getDocumentationFromDeclaration(c, symbol, declaration, location, contentFormat, commentOnly)
+		return getDocumentationFromDeclaration(getMappedLocation, c, symbol, declaration, location, contentFormat, commentOnly)
 	}
 	return ""
 }
 
-func (l *LanguageService) documentationFromAlias(c *checker.Checker, symbol *ast.Symbol, node *ast.Node, contentFormat lsproto.MarkupKind) string {
-	if symbol == nil || symbol.Flags&ast.SymbolFlagsAlias == 0 {
+func documentationFromAlias(getMappedLocation documentationLocationMapper, c *checker.Checker, symbol *ast.Symbol, node *ast.Node, contentFormat lsproto.MarkupKind, commentOnly bool) string {
+	if symbol == nil || symbol.Flags()&ast.SymbolFlagsAlias == 0 {
 		return ""
 	}
 
@@ -134,17 +257,17 @@ func (l *LanguageService) documentationFromAlias(c *checker.Checker, symbol *ast
 	}
 
 	candidates := []*ast.Symbol{aliasedSymbol}
-	if aliasedSymbol.ExportSymbol != nil {
-		candidates = append(candidates, aliasedSymbol.ExportSymbol)
+	if aliasedSymbol.ExportSymbol() != nil {
+		candidates = append(candidates, aliasedSymbol.ExportSymbol())
 	}
 
 	for _, candidate := range candidates {
-		aliasedDeclaration := core.OrElse(candidate.ValueDeclaration, core.FirstOrNil(candidate.Declarations))
+		aliasedDeclaration := core.OrElse(candidate.ValueDeclaration(), core.FirstOrNil(candidate.Declarations()))
 		if aliasedDeclaration == nil {
 			continue
 		}
 
-		if documentation := l.getDocumentationFromDeclaration(c, candidate, aliasedDeclaration, node, contentFormat, false /*commentOnly*/); documentation != "" {
+		if documentation := getDocumentationFromDeclaration(getMappedLocation, c, candidate, aliasedDeclaration, node, contentFormat, commentOnly); documentation != "" {
 			return documentation
 		}
 	}
@@ -152,14 +275,42 @@ func (l *LanguageService) documentationFromAlias(c *checker.Checker, symbol *ast
 	return ""
 }
 
-func (l *LanguageService) getDocumentationFromDeclaration(c *checker.Checker, symbol *ast.Symbol, declaration *ast.Node, location *ast.Node, contentFormat lsproto.MarkupKind, commentOnly bool) string {
+func documentationFromRootSymbols(getMappedLocation documentationLocationMapper, c *checker.Checker, symbol *ast.Symbol, node *ast.Node, contentFormat lsproto.MarkupKind, commentOnly bool) string {
+	if symbol == nil {
+		return ""
+	}
+
+	rootSymbols := c.GetRootSymbols(symbol)
+	if len(rootSymbols) <= 1 {
+		return ""
+	}
+
+	var docs []string
+	for _, rootSymbol := range rootSymbols {
+		if rootSymbol == nil {
+			continue
+		}
+		declarations := rootSymbol.Declarations()
+		if len(declarations) == 0 && rootSymbol.ValueDeclaration() != nil {
+			declarations = []*ast.Node{rootSymbol.ValueDeclaration()}
+		}
+		for _, declaration := range declarations {
+			if documentation := getDocumentationFromDeclaration(getMappedLocation, c, rootSymbol, declaration, node, contentFormat, commentOnly); documentation != "" {
+				docs = core.AppendIfUnique(docs, documentation)
+			}
+		}
+	}
+	return strings.Join(docs, "\n")
+}
+
+func getDocumentationFromDeclaration(getMappedLocation documentationLocationMapper, c *checker.Checker, symbol *ast.Symbol, declaration *ast.Node, location *ast.Node, contentFormat lsproto.MarkupKind, commentOnly bool) string {
 	if declaration == nil {
 		return ""
 	}
 	isMarkdown := contentFormat == lsproto.MarkupKindMarkdown
 	var b strings.Builder
-	if jsdoc := getJSDocOrTag(c, declaration); jsdoc != nil && !(declaration.Flags&ast.NodeFlagsReparsed == 0 && containsTypedefTag(jsdoc)) {
-		l.writeComments(&b, c, jsdoc.Comments(), isMarkdown)
+	if jsdoc := getJSDocOrTag(c, declaration, &collections.Set[*ast.Symbol]{}); jsdoc != nil && !(declaration.Flags&ast.NodeFlagsReparsed == 0 && containsTypedefTag(jsdoc)) {
+		writeComments(getMappedLocation, &b, c, jsdoc.Comments(), isMarkdown)
 		if jsdoc.Kind == ast.KindJSDoc && !commentOnly {
 			if tags := jsdoc.AsJSDoc().Tags; tags != nil {
 				for _, tag := range tags.Nodes {
@@ -179,7 +330,7 @@ func (l *LanguageService) getDocumentationFromDeclaration(c *checker.Checker, sy
 					case ast.KindJSDocParameterTag, ast.KindJSDocPropertyTag:
 						writeOptionalEntityName(&b, tag.Name())
 					case ast.KindJSDocAugmentsTag:
-						writeOptionalEntityName(&b, tag.ClassName())
+						writeOptionalEntityName(&b, tag.ClassName().AsTypeReferenceNode().TypeName)
 					case ast.KindJSDocTemplateTag:
 						for i, tp := range tag.TypeParameters() {
 							if i != 0 {
@@ -216,24 +367,24 @@ func (l *LanguageService) getDocumentationFromDeclaration(c *checker.Checker, sy
 						}
 					} else if tag.Kind == ast.KindJSDocSeeTag && tag.AsJSDocSeeTag().NameExpression != nil {
 						b.WriteString(" — ")
-						l.writeNameLink(&b, c, tag.AsJSDocSeeTag().NameExpression.Name(), "", false /*quote*/, isMarkdown)
+						writeNameLink(getMappedLocation, &b, c, tag.AsJSDocSeeTag().NameExpression.Name(), "", false /*quote*/, isMarkdown)
 						if len(comments) != 0 {
 							b.WriteString(" ")
-							l.writeComments(&b, c, comments, isMarkdown)
+							writeComments(getMappedLocation, &b, c, comments, isMarkdown)
 						}
 					} else if tag.Kind == ast.KindJSDocThrowsTag && tag.AsJSDocThrowsTag().TypeExpression != nil {
 						b.WriteString(" — ")
 						b.WriteString(scanner.GetTextOfNode(tag.AsJSDocThrowsTag().TypeExpression))
 						if len(comments) != 0 {
 							b.WriteString(" ")
-							l.writeComments(&b, c, comments, isMarkdown)
+							writeComments(getMappedLocation, &b, c, comments, isMarkdown)
 						}
 					} else if len(comments) != 0 {
 						b.WriteString(" ")
 						if comments[0].Kind != ast.KindJSDocText || !strings.HasPrefix(comments[0].Text(), "-") {
 							b.WriteString("— ")
 						}
-						l.writeComments(&b, c, comments, isMarkdown)
+						writeComments(getMappedLocation, &b, c, comments, isMarkdown)
 					}
 				}
 			}
@@ -287,6 +438,13 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 
 	// nodeBuilderFlags for classified output (same as signatureHelpNodeBuilderFlags)
 	const classifiedNodeBuilderFlags = nodebuilder.FlagsIgnoreErrors | nodebuilder.FlagsUseAliasDefinedOutsideCurrentScope | nodebuilder.FlagsWriteTypeParametersInQualifiedName
+	var displayEmitContext *printer.EmitContext
+	getEmitContext := func() *printer.EmitContext {
+		if displayEmitContext == nil {
+			displayEmitContext = printer.NewEmitContext()
+		}
+		return displayEmitContext
+	}
 
 	// writeTypeClassified writes a type to dpw with proper classification (punctuation, symbols, keywords).
 	// Falls back to flat text when vsCapability is false or when TypeToTypeNode fails.
@@ -296,7 +454,8 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 			dpw.Write(c.TypeToStringEx(t, enclosing, flags, vc))
 			return
 		}
-		emitContext := printer.NewEmitContext()
+		emitContext := getEmitContext()
+		defer emitContext.Factory.ReleaseArenas()
 		idToSymbol := make(map[*ast.IdentifierNode]*ast.Symbol)
 		nb := checker.NewNodeBuilderEx(c, emitContext, idToSymbol)
 		combinedFlags := nodebuilder.Flags(flags&checker.TypeFormatFlagsNodeBuilderFlagsMask) | classifiedNodeBuilderFlags
@@ -334,7 +493,8 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 				sigOutput = ast.KindCallSignature
 			}
 		}
-		emitContext := printer.NewEmitContext()
+		emitContext := getEmitContext()
+		defer emitContext.Factory.ReleaseArenas()
 		idToSymbol := make(map[*ast.IdentifierNode]*ast.Symbol)
 		nb := checker.NewNodeBuilderEx(c, emitContext, idToSymbol)
 		combinedFlags := nodebuilder.Flags(flags&checker.TypeFormatFlagsNodeBuilderFlagsMask) | classifiedNodeBuilderFlags
@@ -359,6 +519,22 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 		// Use WriteSymbol which calls classificationForSymbol to determine the correct classification
 		text := c.SymbolToStringEx(symbol, enclosing, meaning, flags)
 		dpw.WriteSymbol(text, symbol)
+	}
+	writeModuleImportAttributes := func(symbol *ast.Symbol) {
+		declaration := core.Find(symbol.Declarations(), func(declaration *ast.Node) bool {
+			return ast.IsModuleDeclaration(declaration) && declaration.AsModuleDeclaration().Attributes != nil
+		})
+		if declaration == nil {
+			return
+		}
+		attributes := declaration.AsModuleDeclaration().Attributes
+		emitContext := getEmitContext()
+		emitContext.SetEmitFlags(attributes, printer.EFSingleLine)
+		p := printer.NewPrinter(printer.PrinterOptions{NewLine: core.NewLineKindLF}, printer.PrintHandlers{}, emitContext)
+		tempDpw := newDisplayPartsWriter(vsCapability)
+		p.Write(attributes, ast.GetSourceFileOfNode(declaration), tempDpw, nil)
+		dpw.WriteKeyword(" with ")
+		dpw.WriteFrom(tempDpw)
 	}
 	if node.Kind == ast.KindThisKeyword && ast.IsInExpressionContext(node) || ast.IsThisInTypeQuery(node) {
 		dpw.WriteKeyword("this")
@@ -405,7 +581,7 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 				dpw.WriteKeyword(prefix)
 			}
 			writeSymbolClassified(symbol, container, ast.SymbolFlagsNone, symbolFormatFlags)
-			if symbol.Flags&ast.SymbolFlagsOptional != 0 {
+			if symbol.Flags()&ast.SymbolFlagsOptional != 0 {
 				dpw.WritePunctuation("?")
 			}
 			writeSignatureClassified(sig, container, typeFormatFlags|checker.TypeFormatFlagsWriteCallStyleSignature|checker.TypeFormatFlagsWriteTypeArgumentsOfSignature)
@@ -441,11 +617,11 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 		// Only offer symbol-level expansion for types that tryExpandSymbol handles:
 		// class, interface, enum, namespace/module. For functions/variables/properties,
 		// the node builder's probeTypeExpandability detects expandable type components.
-		if symbol.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface|ast.SymbolFlagsNamespace) == 0 {
+		if symbol.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface|ast.SymbolFlagsNamespace) == 0 {
 			return false
 		}
 		var t *checker.Type
-		if symbol.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 {
+		if symbol.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 {
 			t = c.GetDeclaredTypeOfSymbol(symbol)
 		} else {
 			t = c.GetTypeOfSymbolAtLocation(symbol, node)
@@ -484,7 +660,7 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 	var writeSymbol func(*ast.Symbol)
 	writeSymbol = func(symbol *ast.Symbol) {
 		// Recursively write all meanings of alias
-		if symbol.Flags&ast.SymbolFlagsAlias != 0 && visitedAliases.AddIfAbsent(symbol) {
+		if symbol.Flags()&ast.SymbolFlagsAlias != 0 && visitedAliases.AddIfAbsent(symbol) {
 			if aliasedSymbol := c.GetAliasedSymbol(symbol); aliasedSymbol != c.GetUnknownSymbol() {
 				aliasLevel++
 				writeSymbol(aliasedSymbol)
@@ -494,29 +670,44 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 		var flags ast.SymbolFlags
 		switch meaning {
 		case ast.SemanticMeaningValue:
-			flags = symbol.Flags & (ast.SymbolFlagsValue | ast.SymbolFlagsSignature)
+			flags = symbol.Flags() & (ast.SymbolFlagsValue | ast.SymbolFlagsSignature)
 		case ast.SemanticMeaningType:
-			flags = symbol.Flags & ast.SymbolFlagsType
+			flags = symbol.Flags() & ast.SymbolFlagsType
 		case ast.SemanticMeaningNamespace:
-			flags = symbol.Flags & ast.SymbolFlagsNamespace
+			flags = symbol.Flags() & ast.SymbolFlagsNamespace
 		default:
-			flags = symbol.Flags & (ast.SymbolFlagsValue | ast.SymbolFlagsSignature | ast.SymbolFlagsType | ast.SymbolFlagsNamespace)
+			flags = symbol.Flags() & (ast.SymbolFlagsValue | ast.SymbolFlagsSignature | ast.SymbolFlagsType | ast.SymbolFlagsNamespace)
 		}
 		if flags == 0 {
 			if aliasLevel != 0 || dpw.String() != "" {
 				return
 			}
-			flags = symbol.Flags & (ast.SymbolFlagsValue | ast.SymbolFlagsSignature | ast.SymbolFlagsType | ast.SymbolFlagsNamespace)
+			flags = symbol.Flags() & (ast.SymbolFlagsValue | ast.SymbolFlagsSignature | ast.SymbolFlagsType | ast.SymbolFlagsNamespace)
 			if flags == 0 {
 				return
 			}
 		}
-		if flags&ast.SymbolFlagsProperty != 0 && symbol.ValueDeclaration != nil && ast.IsMethodDeclaration(symbol.ValueDeclaration) {
+		if flags&ast.SymbolFlagsProperty != 0 && symbol.ValueDeclaration() != nil && ast.IsMethodDeclaration(symbol.ValueDeclaration()) {
 			flags = ast.SymbolFlagsMethod
 		}
 		if flags&(ast.SymbolFlagsVariable|ast.SymbolFlagsProperty|ast.SymbolFlagsAccessor) != 0 {
 			writeNewLine()
-			if symbol.CheckFlags&ast.CheckFlagsIndexSymbol == 0 {
+			if symbol.CheckFlags()&ast.CheckFlagsIndexSymbol != 0 {
+				dpw.WritePunctuation("(")
+				dpw.Write("index")
+				dpw.WritePunctuation(") ")
+				if symbol.Parent() != nil {
+					writeSymbolClassified(symbol.Parent(), nil, ast.SymbolFlagsNone, symbolFormatFlags)
+				}
+				dpw.WritePunctuation("[")
+				for i, info := range c.GetIndexInfosOfIndexSymbol(symbol) {
+					if i != 0 {
+						dpw.WritePunctuation(" | ")
+					}
+					writeTypeClassified(info.KeyType(), container, typeFormatFlags)
+				}
+				dpw.WritePunctuation("]: ")
+			} else {
 				switch {
 				case flags&ast.SymbolFlagsProperty != 0:
 					dpw.WritePunctuation("(")
@@ -527,7 +718,7 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 					dpw.Write("accessor")
 					dpw.WritePunctuation(") ")
 				default:
-					decl := symbol.ValueDeclaration
+					decl := symbol.ValueDeclaration()
 					if decl != nil {
 						decl = ast.GetRootDeclaration(decl)
 						switch {
@@ -549,12 +740,12 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 						}
 					}
 				}
-				if symbol.Name == ast.InternalSymbolNameExportEquals && symbol.Parent != nil && symbol.Parent.Flags&ast.SymbolFlagsModule != 0 {
+				if symbol.Name() == ast.InternalSymbolNameExportEquals && symbol.Parent() != nil && symbol.Parent().Flags()&ast.SymbolFlagsModule != 0 {
 					dpw.Write("exports")
 				} else {
 					writeSymbolClassified(symbol, container, ast.SymbolFlagsNone, symbolFormatFlags)
 				}
-				if symbol.Flags&ast.SymbolFlagsOptional != 0 {
+				if symbol.Flags()&ast.SymbolFlagsOptional != 0 {
 					dpw.WritePunctuation("?")
 				}
 				dpw.WritePunctuation(": ")
@@ -570,7 +761,7 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 				// If the type is a constrained type parameter, support expansion:
 				// Level 0: show just "T", signal canIncreaseVerbosity
 				// Level 1+: show "T extends Constraint" with the constraint expanded at level-1
-				if vc != nil && t.Symbol() != nil && t.Symbol().Flags&ast.SymbolFlagsTypeParameter != 0 && c.GetConstraintOfTypeParameter(t) != nil {
+				if vc != nil && t.Symbol() != nil && t.Symbol().Flags()&ast.SymbolFlagsTypeParameter != 0 && c.GetConstraintOfTypeParameter(t) != nil {
 					if vc.Level > 0 {
 						expandVC := &checker.VerbosityContext{
 							Level:               vc.Level - 1,
@@ -587,7 +778,7 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 					writeTypeClassified(t, container, typeFormatFlags)
 				}
 			}
-			setDeclaration(symbol.ValueDeclaration)
+			setDeclaration(core.OrElse(symbol.ValueDeclaration(), core.FirstOrNil(symbol.Declarations())))
 		}
 		if flags&ast.SymbolFlagsEnumMember != 0 {
 			writeNewLine()
@@ -600,12 +791,12 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 				dpw.WriteOperator(" = ")
 				dpw.WriteLiteral(t.AsLiteralType().String())
 			}
-			setDeclaration(symbol.ValueDeclaration)
+			setDeclaration(symbol.ValueDeclaration())
 		}
 		if flags&(ast.SymbolFlagsFunction|ast.SymbolFlagsMethod) != 0 {
 			isMethod := flags&ast.SymbolFlagsMethod != 0
 			prefix := core.IfElse(isMethod, "method", "function ")
-			if ast.IsIdentifier(node) && (ast.IsFunctionLikeDeclaration(node.Parent) || ast.IsMethodSignatureDeclaration(node.Parent)) && node.Parent.Name() == node && slices.Contains(symbol.Declarations, node.Parent) {
+			if ast.IsIdentifier(node) && (ast.IsFunctionLikeDeclaration(node.Parent) || ast.IsMethodSignatureDeclaration(node.Parent)) && node.Parent.Name() == node && slices.Contains(symbol.Declarations(), node.Parent) {
 				setDeclaration(node.Parent)
 				signatures := []*checker.Signature{c.GetSignatureFromDeclaration(node.Parent)}
 				writeSignatures(signatures, prefix, isMethod, symbol)
@@ -618,7 +809,7 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 				}
 				writeSignatures(signatures, prefix, isMethod, symbol)
 			}
-			setDeclaration(symbol.ValueDeclaration)
+			setDeclaration(symbol.ValueDeclaration())
 		}
 		if flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 {
 			if node.Kind == ast.KindThisKeyword || ast.IsThisInTypeQuery(node) {
@@ -650,7 +841,7 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 						}
 						if !tryExpandSymbol(symbol, flags) {
 							if classExpression == nil {
-								if core.Some(symbol.Declarations, func(d *ast.Node) bool {
+								if core.Some(symbol.Declarations(), func(d *ast.Node) bool {
 									return ast.IsClassDeclaration(d) && ast.HasAbstractModifier(d)
 								}) {
 									dpw.WriteKeyword("abstract ")
@@ -672,15 +863,15 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 				}
 			}
 			if flags&ast.SymbolFlagsClass != 0 {
-				setDeclaration(symbol.ValueDeclaration)
+				setDeclaration(symbol.ValueDeclaration())
 			} else {
-				setDeclaration(core.Find(symbol.Declarations, ast.IsInterfaceDeclaration))
+				setDeclaration(core.Find(symbol.Declarations(), ast.IsInterfaceDeclaration))
 			}
 		}
 		if flags&ast.SymbolFlagsEnum != 0 {
 			writeNewLine()
 			if !tryExpandSymbol(symbol, flags) {
-				if core.Some(symbol.Declarations, func(d *ast.Node) bool {
+				if core.Some(symbol.Declarations(), func(d *ast.Node) bool {
 					return ast.IsEnumDeclaration(d) && ast.IsEnumConst(d)
 				}) {
 					dpw.WriteKeyword("const ")
@@ -688,22 +879,28 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 				dpw.WriteKeyword("enum ")
 				writeSymbolClassified(symbol, container, ast.SymbolFlagsNone, symbolFormatFlags)
 			}
-			setDeclaration(core.Find(symbol.Declarations, ast.IsEnumDeclaration))
+			setDeclaration(core.Find(symbol.Declarations(), ast.IsEnumDeclaration))
 		}
 		if flags&ast.SymbolFlagsModule != 0 {
 			writeNewLine()
 			if !tryExpandSymbol(symbol, flags) {
-				isModule := symbol.ValueDeclaration != nil && (ast.IsSourceFile(symbol.ValueDeclaration) || ast.IsAmbientModule(symbol.ValueDeclaration))
+				isModule := symbol.ValueDeclaration() != nil && (ast.IsSourceFile(symbol.ValueDeclaration()) || ast.IsAmbientModule(symbol.ValueDeclaration()))
 				dpw.WriteKeyword(core.IfElse(isModule, "module ", "namespace "))
 				writeSymbolClassified(symbol, container, ast.SymbolFlagsNone, symbolFormatFlags)
+				writeModuleImportAttributes(symbol)
 			}
-			setDeclaration(core.Find(symbol.Declarations, ast.IsModuleDeclaration))
+			setDeclaration(core.Find(symbol.Declarations(), ast.IsModuleDeclaration))
 		}
 		if flags&ast.SymbolFlagsTypeParameter != 0 {
 			writeNewLine()
 			dpw.WritePunctuation("(")
 			dpw.Write("type parameter")
 			dpw.WritePunctuation(") ")
+			if ast.IsIdentifier(node) && ast.IsTypeReferenceNode(node.Parent) && checker.IsDistributedTypeParameter(c.GetTypeAtLocation(node.Parent)) {
+				dpw.WritePunctuation("(")
+				dpw.Write("distributed")
+				dpw.WritePunctuation(") ")
+			}
 			tp := c.GetDeclaredTypeOfSymbol(symbol)
 			writeSymbolClassified(symbol, container, ast.SymbolFlagsNone, symbolFormatFlags)
 			cons := c.GetConstraintOfTypeParameter(tp)
@@ -712,11 +909,11 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 				writeTypeClassified(cons, container, typeFormatFlags)
 			}
 			// Show context: "in ClassName<T>" or "in funcName<T>(...)"
-			if symbol.Parent != nil {
+			if symbol.Parent() != nil {
 				// Class/Interface type parameter
 				dpw.WriteKeyword(" in ")
-				writeSymbolClassified(symbol.Parent, container, ast.SymbolFlagsNone, symbolFormatFlags)
-				if parentType := c.GetDeclaredTypeOfSymbol(symbol.Parent); parentType.AsInterfaceType() != nil {
+				writeSymbolClassified(symbol.Parent(), container, ast.SymbolFlagsNone, symbolFormatFlags)
+				if parentType := c.GetDeclaredTypeOfSymbol(symbol.Parent()); parentType.AsInterfaceType() != nil {
 					parentParams := parentType.AsInterfaceType().LocalTypeParameters()
 					writeTypeParams(parentParams)
 				}
@@ -747,7 +944,7 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 					}
 				}
 			}
-			setDeclaration(core.Find(symbol.Declarations, ast.IsTypeParameterDeclaration))
+			setDeclaration(core.Find(symbol.Declarations(), ast.IsTypeParameterDeclaration))
 		}
 		if flags&ast.SymbolFlagsTypeAlias != 0 {
 			writeNewLine()
@@ -762,7 +959,7 @@ func getQuickInfoAndDeclarationAtLocation(c *checker.Checker, symbol *ast.Symbol
 				typeAliasType = c.GetDeclaredTypeOfSymbol(symbol)
 			}
 			writeTypeClassified(typeAliasType, container, typeFormatFlags|checker.TypeFormatFlagsInTypeAlias)
-			setDeclaration(core.Find(symbol.Declarations, ast.IsTypeOrJSTypeAliasDeclaration))
+			setDeclaration(core.Find(symbol.Declarations(), ast.IsTypeOrJSTypeAliasDeclaration))
 		}
 		if flags&ast.SymbolFlagsSignature != 0 {
 			writeNewLine()
@@ -846,149 +1043,6 @@ func containsTypedefTag(jsdoc *ast.Node) bool {
 	return false
 }
 
-func getJSDoc(node *ast.Node) *ast.Node {
-	return core.LastOrNil(node.JSDoc(nil))
-}
-
-func getJSDocOrTag(c *checker.Checker, node *ast.Node) *ast.Node {
-	if jsdoc := getJSDoc(node); jsdoc != nil {
-		return jsdoc
-	}
-	switch {
-	case ast.IsParameterDeclaration(node):
-		name := node.Name()
-		if ast.IsBindingPattern(name) {
-			// For binding patterns, match JSDoc @param tags by position rather than by name
-			return getJSDocParameterTagByPosition(c, node)
-		}
-		return getMatchingJSDocTag(c, node.Parent, name.Text(), isMatchingParameterTag)
-	case ast.IsTypeParameterDeclaration(node):
-		return getMatchingJSDocTag(c, node.Parent, node.Name().Text(), isMatchingTemplateTag)
-	case ast.IsVariableDeclaration(node) && ast.IsVariableDeclarationList(node.Parent) && core.FirstOrNil(node.Parent.AsVariableDeclarationList().Declarations.Nodes) == node:
-		return getJSDocOrTag(c, node.Parent.Parent)
-	case (ast.IsFunctionExpressionOrArrowFunction(node) || ast.IsClassExpression(node)) &&
-		(ast.IsVariableDeclaration(node.Parent) || ast.IsPropertyDeclaration(node.Parent) || ast.IsPropertyAssignment(node.Parent)) && node.Parent.Initializer() == node:
-		return getJSDocOrTag(c, node.Parent)
-	case ast.IsBindingElement(node) && ast.IsObjectBindingPattern(node.Parent):
-		if name := node.PropertyNameOrName(); ast.IsIdentifier(name) {
-			if objectType := c.GetTypeAtLocation(node.Parent); objectType != nil {
-				if prop := c.GetPropertyOfType(objectType, name.Text()); prop != nil {
-					for _, d := range prop.Declarations {
-						if jsdoc := getJSDoc(d); jsdoc != nil {
-							return jsdoc
-						}
-					}
-				}
-			}
-		}
-	}
-	if symbol := node.Symbol(); symbol != nil && node.Parent != nil {
-		if ast.IsFunctionDeclaration(node) || ast.IsMethodDeclaration(node) || ast.IsMethodSignatureDeclaration(node) || ast.IsConstructorDeclaration(node) || ast.IsConstructSignatureDeclaration(node) {
-			firstSignature := core.Find(symbol.Declarations, ast.IsFunctionLike)
-			if firstSignature != nil && node != firstSignature {
-				if jsDoc := getJSDocOrTag(c, firstSignature); jsDoc != nil {
-					return jsDoc
-				}
-			}
-		}
-		if ast.IsClassOrInterfaceLike(node.Parent) {
-			isStatic := ast.HasStaticModifier(node)
-			classType := c.GetDeclaredTypeOfSymbol(node.Parent.Symbol())
-			if isStatic {
-				// For static members, use the checker's base constructor type resolution.
-				// This correctly handles intersection constructor types from mixins
-				// (e.g., typeof MixinClass & T) by preserving the full intersection.
-				staticBaseType := c.GetApparentType(c.GetBaseConstructorTypeOfClass(classType))
-				if prop := c.GetPropertyOfType(staticBaseType, symbol.Name); prop != nil && prop.ValueDeclaration != nil {
-					if jsDoc := getJSDocOrTag(c, prop.ValueDeclaration); jsDoc != nil {
-						return jsDoc
-					}
-				}
-			} else {
-				for _, baseType := range c.GetBaseTypes(classType) {
-					if prop := c.GetPropertyOfType(baseType, symbol.Name); prop != nil && prop.ValueDeclaration != nil {
-						if jsDoc := getJSDocOrTag(c, prop.ValueDeclaration); jsDoc != nil {
-							return jsDoc
-						}
-					}
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func getMatchingJSDocTag(c *checker.Checker, node *ast.Node, name string, match func(*ast.Node, string) bool) *ast.Node {
-	if jsdoc := getJSDocOrTag(c, node); jsdoc != nil && jsdoc.Kind == ast.KindJSDoc {
-		if tags := jsdoc.AsJSDoc().Tags; tags != nil {
-			for _, tag := range tags.Nodes {
-				if match(tag, name) {
-					return tag
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// getJSDocParameterTagByPosition finds a JSDoc @param tag for a binding pattern parameter by position.
-// Since binding patterns don't have a simple name, we match the @param tag at the same index as the parameter.
-func getJSDocParameterTagByPosition(c *checker.Checker, param *ast.Node) *ast.Node {
-	parent := param.Parent
-	if parent == nil {
-		return nil
-	}
-
-	// Find the parameter's index in the parent's parameters list
-	params := parent.Parameters()
-	paramIndex := -1
-	for i, p := range params {
-		if p.AsNode() == param {
-			paramIndex = i
-			break
-		}
-	}
-	if paramIndex < 0 {
-		return nil
-	}
-
-	// Get the JSDoc for the parent function/method
-	jsdoc := getJSDocOrTag(c, parent)
-	if jsdoc == nil || jsdoc.Kind != ast.KindJSDoc {
-		return nil
-	}
-
-	// Collect all @param tags in order
-	tags := jsdoc.AsJSDoc().Tags
-	if tags == nil {
-		return nil
-	}
-
-	paramTagIndex := 0
-	for _, tag := range tags.Nodes {
-		if tag.Kind == ast.KindJSDocParameterTag {
-			if paramTagIndex == paramIndex {
-				return tag
-			}
-			paramTagIndex++
-		}
-	}
-	return nil
-}
-
-func isMatchingParameterTag(tag *ast.Node, name string) bool {
-	return tag.Kind == ast.KindJSDocParameterTag && isNodeWithName(tag, name)
-}
-
-func isMatchingTemplateTag(tag *ast.Node, name string) bool {
-	return tag.Kind == ast.KindJSDocTemplateTag && core.Some(tag.TypeParameters(), func(tp *ast.Node) bool { return isNodeWithName(tp, name) })
-}
-
-func isNodeWithName(node *ast.Node, name string) bool {
-	nodeName := node.Name()
-	return ast.IsIdentifier(nodeName) && nodeName.Text() == name
-}
-
 func writeCode(b *strings.Builder, lang string, code string) {
 	if code == "" {
 		return
@@ -1010,20 +1064,20 @@ func writeCode(b *strings.Builder, lang string, code string) {
 	b.WriteByte('\n')
 }
 
-func (l *LanguageService) writeComments(b *strings.Builder, c *checker.Checker, comments []*ast.Node, isMarkdown bool) {
+func writeComments(getMappedLocation documentationLocationMapper, b *strings.Builder, c *checker.Checker, comments []*ast.Node, isMarkdown bool) {
 	for _, comment := range comments {
 		switch comment.Kind {
 		case ast.KindJSDocText:
 			b.WriteString(comment.Text())
 		case ast.KindJSDocLink, ast.KindJSDocLinkPlain:
-			l.writeJSDocLink(b, c, comment, false /*quote*/, isMarkdown)
+			writeJSDocLink(getMappedLocation, b, c, comment, false /*quote*/, isMarkdown)
 		case ast.KindJSDocLinkCode:
-			l.writeJSDocLink(b, c, comment, true /*quote*/, isMarkdown)
+			writeJSDocLink(getMappedLocation, b, c, comment, true /*quote*/, isMarkdown)
 		}
 	}
 }
 
-func (l *LanguageService) writeJSDocLink(b *strings.Builder, c *checker.Checker, link *ast.Node, quote bool, isMarkdown bool) {
+func writeJSDocLink(getMappedLocation documentationLocationMapper, b *strings.Builder, c *checker.Checker, link *ast.Node, quote bool, isMarkdown bool) {
 	name := link.Name()
 	text := strings.Trim(link.Text(), " ")
 	if name == nil {
@@ -1052,22 +1106,22 @@ func (l *LanguageService) writeJSDocLink(b *strings.Builder, c *checker.Checker,
 		}
 		return
 	}
-	l.writeNameLink(b, c, name, text, quote, isMarkdown)
+	writeNameLink(getMappedLocation, b, c, name, text, quote, isMarkdown)
 }
 
-func (l *LanguageService) writeNameLink(b *strings.Builder, c *checker.Checker, name *ast.Node, text string, quote bool, isMarkdown bool) {
+func writeNameLink(getMappedLocation documentationLocationMapper, b *strings.Builder, c *checker.Checker, name *ast.Node, text string, quote bool, isMarkdown bool) {
 	declarations := getDeclarationsFromLocation(c, name)
 	if len(declarations) != 0 {
 		declaration := declarations[0]
 		file := ast.GetSourceFileOfNode(declaration)
 		node := core.OrElse(ast.GetNameOfDeclaration(declaration), declaration)
-		loc := l.getMappedLocation(file.FileName(), createRangeFromNode(node, file))
+		loc, fidelity := getMappedLocation(file, createRangeFromNode(node, file))
 		prefixLen := core.IfElse(strings.HasPrefix(text, "()"), 2, 0)
 		linkText := trimCommentPrefix(text[prefixLen:])
 		if linkText == "" {
 			linkText = getEntityNameString(name) + text[:prefixLen]
 		}
-		if isMarkdown {
+		if isMarkdown && fidelity.IsSingleSegment() {
 			linkUri := fmt.Sprintf("%s#%d,%d-%d,%d", loc.Uri, loc.Range.Start.Line+1, loc.Range.Start.Character+1, loc.Range.End.Line+1, loc.Range.End.Character+1)
 			writeMarkdownLink(b, linkText, linkUri, quote)
 		} else {

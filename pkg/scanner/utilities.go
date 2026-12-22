@@ -8,6 +8,7 @@ import (
 	"github.com/buke/typescript-go-internal/v7/pkg/ast"
 	"github.com/buke/typescript-go-internal/v7/pkg/core"
 	"github.com/buke/typescript-go-internal/v7/pkg/debug"
+	"github.com/buke/typescript-go-internal/v7/pkg/stringutil"
 )
 
 func tokenIsIdentifierOrKeyword(token ast.Kind) bool {
@@ -15,11 +16,57 @@ func tokenIsIdentifierOrKeyword(token ast.Kind) bool {
 }
 
 func IdentifierToKeywordKind(node *ast.Identifier) ast.Kind {
-	return textToKeyword[node.Text]
+	return lookupKeyword(node.Text)
 }
 
 func GetSourceTextOfNodeFromSourceFile(sourceFile *ast.SourceFile, node *ast.Node, includeTrivia bool) string {
 	return GetTextOfNodeFromSourceText(sourceFile.Text(), node, includeTrivia)
+}
+
+func isJSDocTypeExpressionOrChild(node *ast.Node) bool {
+	if ast.IsJSDocTypeExpression(node) {
+		return true
+	}
+	if node.Flags&(ast.NodeFlagsJSDoc|ast.NodeFlagsReparsed) == 0 {
+		return false
+	}
+	for current := node; current != nil; current = current.Parent {
+		if ast.IsTypeNode(current) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeJSDocTypeSourceText(text string) string {
+	lineStarts := core.ComputeECMALineStarts(text)
+	if len(lineStarts) == 1 {
+		return stripLeadingJSDocComment(text)
+	}
+
+	var result strings.Builder
+	result.Grow(len(text))
+	newLine := core.NewLineKindLF.GetNewLineCharacter()
+	for i, lineStart := range lineStarts {
+		if i > 0 {
+			result.WriteString(newLine)
+		}
+		lineEnd := len(text)
+		if i+1 < len(lineStarts) {
+			lineEnd = int(lineStarts[i+1])
+		}
+		line := strings.TrimRightFunc(text[lineStart:lineEnd], stringutil.IsLineBreak)
+		result.WriteString(stripLeadingJSDocComment(line))
+	}
+	return result.String()
+}
+
+func stripLeadingJSDocComment(line string) string {
+	line = strings.TrimLeftFunc(line, stringutil.IsWhiteSpaceLike)
+	if len(line) > 0 && line[0] == '*' {
+		line = line[1:]
+	}
+	return strings.TrimLeftFunc(line, stringutil.IsWhiteSpaceLike)
 }
 
 func GetTextOfNodeFromSourceText(sourceText string, node *ast.Node, includeTrivia bool) string {
@@ -31,6 +78,9 @@ func GetTextOfNodeFromSourceText(sourceText string, node *ast.Node, includeTrivi
 		pos = SkipTrivia(sourceText, pos)
 	}
 	text := sourceText[pos:node.End()]
+	if isJSDocTypeExpressionOrChild(node) {
+		text = normalizeJSDocTypeSourceText(text)
+	}
 	if node.Flags&ast.NodeFlagsReparserTransformedLiteral != 0 {
 		// This is similar to `getLiteralTextOfNode` in the printer, but without the context of an `emitContext` to provide overrides
 		if ast.IsStringLiteral(node) {
@@ -46,10 +96,6 @@ func GetTextOfNodeFromSourceText(sourceText string, node *ast.Node, includeTrivi
 		// Fail on any other kinds.
 		debug.FailBadSyntaxKind(node, "Unexpected reparser-transformed node kind")
 	}
-	// if (isJSDocTypeExpressionOrChild(node)) {
-	//     // strip space + asterisk at line start
-	//     text = text.split(/\r\n|\n|\r/).map(line => line.replace(/^\s*\*/, "").trimStart()).join("\n");
-	// }
 	return text
 }
 

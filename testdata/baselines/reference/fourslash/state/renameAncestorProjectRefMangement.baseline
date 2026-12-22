@@ -1,4 +1,4 @@
-UseCaseSensitiveFileNames: true
+CaseSensitivity: true
 //// [/projects/container/compositeExec/index.ts] *new* 
 import { myConst } from "../lib";
 export function getMyConst() {
@@ -147,7 +147,7 @@ Config File Names::
       "line": 0,
       "character": 9
     },
-    "newName": "?"
+    "newName": "RENAME_PLACEHOLDER"
   }
 }
 

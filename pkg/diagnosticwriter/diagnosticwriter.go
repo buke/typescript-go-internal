@@ -14,13 +14,21 @@ import (
 	"github.com/buke/typescript-go-internal/v7/pkg/diagnostics"
 	"github.com/buke/typescript-go-internal/v7/pkg/locale"
 	"github.com/buke/typescript-go-internal/v7/pkg/scanner"
+	"github.com/buke/typescript-go-internal/v7/pkg/spanmap"
 	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 )
 
 type FileLike interface {
-	FileName() string
+	FileName() tspath.RootedFilePath
 	Text() string
 	ECMALineMap() []core.TextPos
+}
+
+func formatFileNameRelativeTo(fileName tspath.RootedFilePath, directory tspath.RootedDirectoryPath, caseSensitivity tspath.CaseSensitivity) string {
+	if relativePath, ok := caseSensitivity.RelativePathFromDirectory(directory, fileName); ok {
+		return relativePath.AsString()
+	}
+	return fileName.AsString()
 }
 
 // Diagnostic interface abstracts over ast.Diagnostic and LSP diagnostics
@@ -31,6 +39,9 @@ type Diagnostic interface {
 	Len() int
 	Code() int32
 	Category() diagnostics.Category
+	// Source is a custom prefix shown before the code instead of "TS" (empty means "TS"). A non-empty
+	// value marks the diagnostic as coming from an external source (e.g. a content mapper).
+	Source() string
 	Localize(locale locale.Locale) string
 	MessageChain() []Diagnostic
 	RelatedInformation() []Diagnostic
@@ -51,17 +62,108 @@ func (d *ASTDiagnostic) RelatedInformation() []Diagnostic {
 }
 
 func (d *ASTDiagnostic) File() FileLike {
-	if file := d.Diagnostic.File(); file != nil {
-		return file
+	file := d.Diagnostic.File()
+	if file == nil {
+		return nil
 	}
-	return nil
+	fileName := file.FileName()
+	if canonical := file.CanonicalSourceFile(); canonical != nil {
+		fileName = canonical.FileName()
+	}
+	if d.resolve().useOriginal {
+		// The mapper's own diagnostics (Source != "") already carry original ranges; compiler
+		// diagnostics have their transformed ranges mapped back. Both render against the original,
+		// untransformed text. Diagnostics in synthesized code (see resolve) keep the virtual text.
+		return newOriginalTextFile(file, fileName)
+	}
+	if fileName != file.FileName() {
+		return &renamedFile{file: file, fileName: fileName}
+	}
+	return file
 }
+
+func (d *ASTDiagnostic) Source() string {
+	return d.Diagnostic.Source()
+}
+
+func (d *ASTDiagnostic) Pos() int { return d.resolve().loc.Pos() }
+func (d *ASTDiagnostic) End() int { return d.resolve().loc.End() }
+func (d *ASTDiagnostic) Len() int { return d.resolve().loc.Len() }
+
+// resolvedLocation describes how a diagnostic on a content-mapped file should be reported.
+type resolvedLocation struct {
+	loc         core.TextRange
+	useOriginal bool // render against the file's original, untransformed text
+	synthesized bool // the range is in virtual code with no corresponding original location
+}
+
+// resolve determines where and against which text a diagnostic should be reported. A content mapper's
+// own diagnostics already carry original ranges. A compiler diagnostic on a content-mapped file has its
+// virtual range mapped back to the original; if it falls entirely within synthesized code, there is no
+// original location, so it is shown against the virtual text and flagged as synthesized.
+func (d *ASTDiagnostic) resolve() resolvedLocation {
+	loc := d.Diagnostic.Loc()
+	file := d.Diagnostic.File()
+	switch {
+	case file == nil:
+		return resolvedLocation{loc: loc}
+	case d.Diagnostic.Source() != "":
+		return resolvedLocation{loc: loc, useOriginal: true}
+	case file.SpanMap() != nil:
+		mapped, fidelity := file.SpanMap().VirtualToOriginalSpan(loc)
+		if fidelity == spanmap.FidelityNone {
+			return resolvedLocation{loc: loc, synthesized: true}
+		}
+		return resolvedLocation{loc: mapped, useOriginal: true}
+	default:
+		return resolvedLocation{loc: loc}
+	}
+}
+
+// originalTextFile presents a source file's original (untransformed) text as a FileLike, so that
+// diagnostics whose ranges point into that text render at the correct locations.
+type originalTextFile struct {
+	fileName tspath.RootedFilePath
+	text     string
+	lineMap  []core.TextPos
+}
+
+func newOriginalTextFile(file *ast.SourceFile, fileName tspath.RootedFilePath) *originalTextFile {
+	text := file.OriginalText()
+	return &originalTextFile{
+		fileName: fileName,
+		text:     text,
+		lineMap:  []core.TextPos(core.ComputeECMALineStarts(text)),
+	}
+}
+
+func (f *originalTextFile) FileName() tspath.RootedFilePath { return f.fileName }
+func (f *originalTextFile) Text() string                    { return f.text }
+func (f *originalTextFile) ECMALineMap() []core.TextPos     { return f.lineMap }
+
+type renamedFile struct {
+	file     *ast.SourceFile
+	fileName tspath.RootedFilePath
+}
+
+func (f *renamedFile) FileName() tspath.RootedFilePath { return f.fileName }
+func (f *renamedFile) Text() string                    { return f.file.Text() }
+func (f *renamedFile) ECMALineMap() []core.TextPos     { return f.file.ECMALineMap() }
 
 func (d *ASTDiagnostic) MessageChain() []Diagnostic {
 	chain := d.Diagnostic.MessageChain()
-	result := make([]Diagnostic, len(chain))
-	for i, c := range chain {
-		result[i] = &ASTDiagnostic{c}
+	result := make([]Diagnostic, 0, len(chain)+1)
+	for _, c := range chain {
+		result = append(result, &ASTDiagnostic{c})
+	}
+	if d.resolve().synthesized {
+		// The diagnostic points into synthesized virtual code; make clear the shown location is not in the
+		// original file, and which content mapper produced it.
+		note := ast.NewCompilerDiagnostic(
+			diagnostics.This_location_is_in_virtual_code_produced_by_the_content_mapper_0_and_has_no_corresponding_location_in_the_original_file,
+			d.Diagnostic.File().ContentMapper(),
+		)
+		result = append(result, WrapASTDiagnostic(note))
 	}
 	return result
 }
@@ -100,8 +202,9 @@ func CompareASTDiagnostics(a, b *ASTDiagnostic) int {
 
 type FormattingOptions struct {
 	Locale locale.Locale
-	tspath.ComparePathsOptions
-	NewLine string
+	tspath.CaseSensitivity
+	CurrentDirectory tspath.RootedDirectoryPath
+	NewLine          string
 }
 
 const (
@@ -140,7 +243,7 @@ func FormatDiagnosticWithColorAndContext(output io.Writer, diagnostic Diagnostic
 	}
 
 	writeWithStyleAndReset(output, diagnostic.Category().Name(), getCategoryFormat(diagnostic.Category()))
-	fmt.Fprintf(output, "%s TS%d: %s", foregroundColorEscapeGrey, diagnostic.Code(), resetEscapeSequence)
+	fmt.Fprintf(output, "%s %s%d: %s", foregroundColorEscapeGrey, diagnosticPrefix(diagnostic), diagnostic.Code(), resetEscapeSequence)
 	WriteFlattenedDiagnosticMessage(output, diagnostic, formatOpts.NewLine, formatOpts.Locale)
 
 	if diagnostic.File() != nil && diagnostic.Code() != diagnostics.File_appears_to_be_binary.Code() {
@@ -280,6 +383,15 @@ func flattenDiagnosticMessageChain(writer io.Writer, chain Diagnostic, newLine s
 	}
 }
 
+// diagnosticPrefix returns the prefix shown before a diagnostic's code, e.g. "TS" for compiler
+// diagnostics or a content mapper's custom source for its diagnostics.
+func diagnosticPrefix(diagnostic Diagnostic) string {
+	if source := diagnostic.Source(); source != "" {
+		return source
+	}
+	return "TS"
+}
+
 func getCategoryFormat(category diagnostics.Category) string {
 	switch category {
 	case diagnostics.CategoryError:
@@ -306,9 +418,9 @@ func WriteLocation(output io.Writer, file FileLike, pos int, formatOpts *Formatt
 	firstLine, firstChar := scanner.GetECMALineAndUTF16CharacterOfPosition(file, pos)
 	var relativeFileName string
 	if formatOpts != nil {
-		relativeFileName = tspath.ConvertToRelativePath(file.FileName(), formatOpts.ComparePathsOptions)
+		relativeFileName = formatFileNameRelativeTo(file.FileName(), formatOpts.CurrentDirectory, formatOpts.CaseSensitivity)
 	} else {
-		relativeFileName = file.FileName()
+		relativeFileName = file.FileName().AsString()
 	}
 
 	writeWithStyleAndReset(output, relativeFileName, foregroundColorEscapeCyan)
@@ -398,7 +510,7 @@ func getErrorSummary(diags []Diagnostic) *ErrorSummary {
 	// !!!
 	// Need an ordered map here, but sorting for consistency.
 	sortedFiles := slices.SortedFunc(maps.Keys(errorsByFile), func(a, b FileLike) int {
-		return strings.Compare(a.FileName(), b.FileName())
+		return a.FileName().Compare(b.FileName())
 	})
 
 	return &ErrorSummary{
@@ -445,10 +557,7 @@ func prettyPathForFileError(file FileLike, fileErrors []Diagnostic, formatOpts *
 		return ""
 	}
 	line := scanner.GetECMALineOfPosition(file, fileErrors[0].Pos())
-	fileName := file.FileName()
-	if tspath.PathIsAbsolute(fileName) && tspath.PathIsAbsolute(formatOpts.CurrentDirectory) {
-		fileName = tspath.ConvertToRelativePath(file.FileName(), formatOpts.ComparePathsOptions)
-	}
+	fileName := formatFileNameRelativeTo(file.FileName(), formatOpts.CurrentDirectory, formatOpts.CaseSensitivity)
 	return fmt.Sprintf(
 		"%s%s:%d%s",
 		fileName,
@@ -468,11 +577,11 @@ func WriteFormatDiagnostic(output io.Writer, diagnostic Diagnostic, formatOpts *
 	if diagnostic.File() != nil {
 		line, character := scanner.GetECMALineAndUTF16CharacterOfPosition(diagnostic.File(), diagnostic.Pos())
 		fileName := diagnostic.File().FileName()
-		relativeFileName := tspath.ConvertToRelativePath(fileName, formatOpts.ComparePathsOptions)
+		relativeFileName := formatFileNameRelativeTo(fileName, formatOpts.CurrentDirectory, formatOpts.CaseSensitivity)
 		fmt.Fprintf(output, "%s(%d,%d): ", relativeFileName, line+1, int(character)+1)
 	}
 
-	fmt.Fprintf(output, "%s TS%d: ", diagnostic.Category().Name(), diagnostic.Code())
+	fmt.Fprintf(output, "%s %s%d: ", diagnostic.Category().Name(), diagnosticPrefix(diagnostic), diagnostic.Code())
 	WriteFlattenedDiagnosticMessage(output, diagnostic, formatOpts.NewLine, formatOpts.Locale)
 	fmt.Fprint(output, formatOpts.NewLine)
 }

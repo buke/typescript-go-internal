@@ -1,22 +1,48 @@
 package ls
 
 import (
+	"github.com/buke/typescript-go-internal/v7/pkg/ast"
 	"github.com/buke/typescript-go-internal/v7/pkg/core"
 	"github.com/buke/typescript-go-internal/v7/pkg/ls/lsconv"
 	"github.com/buke/typescript-go-internal/v7/pkg/lsp/lsproto"
 	"github.com/buke/typescript-go-internal/v7/pkg/outputpaths"
 	"github.com/buke/typescript-go-internal/v7/pkg/sourcemap"
+	"github.com/buke/typescript-go-internal/v7/pkg/spanmap"
 	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 )
 
-func (l *LanguageService) getMappedLocation(fileName string, fileRange core.TextRange) lsproto.Location {
+// sourceFileRangeToLSPLocation maps a range from an arbitrary program SourceFile to an LSP location,
+// composing content-mapper span maps and declaration source maps as needed. LS features should use this
+// for cross-file results instead of calling getMappedLocation or lsconv.ToLSPLocation directly.
+// This unfiltered form is appropriate for diagnostics and text edits.
+func (l *LanguageService) sourceFileRangeToLSPLocation(file *ast.SourceFile, fileRange core.TextRange) (lsproto.Location, spanmap.Fidelity) {
+	if file.ContentMapper() != "" {
+		return l.converters.ToLSPLocation(file, fileRange)
+	}
+	return l.getMappedLocation(file.FileName(), fileRange)
+}
+
+// sourceFileRangeToLSPLocationForFeature is the preferred conversion for visible LS results that may
+// come from another file. It applies content-mapper feature filtering and follows declaration source maps.
+// Do not use it for diagnostics or text edits.
+func (l *LanguageService) sourceFileRangeToLSPLocationForFeature(file *ast.SourceFile, fileRange core.TextRange, feature spanmap.Feature) (lsproto.Location, spanmap.Fidelity) {
+	if file.ContentMapper() != "" {
+		return l.converters.ToLSPLocationForFeature(file, fileRange, feature)
+	}
+	return l.getMappedLocation(file.FileName(), fileRange)
+}
+
+// getMappedLocation follows declaration source maps from a .d.ts range to its source location.
+// It is an implementation detail of sourceFileRangeToLSPLocation; LS features should not call it directly,
+// because it does not preserve a content-mapper projection or apply span-map feature filtering.
+func (l *LanguageService) getMappedLocation(fileName tspath.RootedFilePath, fileRange core.TextRange) (lsproto.Location, spanmap.Fidelity) {
 	startPos := l.tryGetSourcePosition(fileName, core.TextPos(fileRange.Pos()))
 	if startPos == nil {
-		lspRange := l.createLspRangeFromRange(fileRange, l.getScript(fileName))
+		lspRange, fidelity := l.createLspRangeFromRange(fileRange, l.getScript(fileName))
 		return lsproto.Location{
 			Uri:   lsconv.FileNameToDocumentURI(fileName),
 			Range: lspRange,
-		}
+		}, fidelity
 	}
 	endPos := l.tryGetSourcePosition(fileName, core.TextPos(fileRange.End()))
 	if endPos == nil || endPos.FileName != startPos.FileName || endPos.Pos < startPos.Pos {
@@ -29,27 +55,34 @@ func (l *LanguageService) getMappedLocation(fileName string, fileRange core.Text
 		}
 	}
 	newRange := core.NewTextRange(startPos.Pos, endPos.Pos)
-	lspRange := l.createLspRangeFromRange(newRange, l.getScript(startPos.FileName))
+	lspRange, fidelity := l.createLspRangeFromRange(newRange, l.getScript(startPos.FileName))
 	return lsproto.Location{
 		Uri:   lsconv.FileNameToDocumentURI(startPos.FileName),
 		Range: lspRange,
-	}
+	}, fidelity
 }
 
 type script struct {
-	fileName string
+	fileName tspath.RootedFilePath
 	text     string
 }
 
-func (s *script) FileName() string {
+func (s *script) FileName() tspath.RootedFilePath {
 	return s.fileName
 }
+
+func (s *script) OriginalFileName() tspath.RootedFilePath { return s.fileName }
 
 func (s *script) Text() string {
 	return s.text
 }
 
-func (l *LanguageService) getScript(fileName string) *script {
+func (s *script) OriginalText() string      { return s.text }
+func (s *script) SpanMap() *spanmap.SpanMap { return nil }
+
+var _ lsconv.Script = (*script)(nil)
+
+func (l *LanguageService) getScript(fileName tspath.RootedFilePath) *script {
 	text, ok := l.host.ReadFile(fileName)
 	if !ok {
 		return nil
@@ -58,7 +91,7 @@ func (l *LanguageService) getScript(fileName string) *script {
 }
 
 func (l *LanguageService) tryGetSourcePosition(
-	fileName string,
+	fileName tspath.RootedFilePath,
 	position core.TextPos,
 ) *sourcemap.DocumentPosition {
 	newPos := l.tryGetSourcePositionWorker(fileName, position)
@@ -71,10 +104,10 @@ func (l *LanguageService) tryGetSourcePosition(
 }
 
 func (l *LanguageService) tryGetSourcePositionWorker(
-	fileName string,
+	fileName tspath.RootedFilePath,
 	position core.TextPos,
 ) *sourcemap.DocumentPosition {
-	if !tspath.IsDeclarationFileName(fileName) {
+	if !fileName.IsDeclarationFile() {
 		return nil
 	}
 
@@ -90,7 +123,7 @@ func (l *LanguageService) tryGetSourcePositionWorker(
 }
 
 func (l *LanguageService) tryGetGeneratedPosition(
-	fileName string,
+	fileName tspath.RootedFilePath,
 	position core.TextPos,
 ) *sourcemap.DocumentPosition {
 	newPos := l.tryGetGeneratedPositionWorker(fileName, position)
@@ -103,10 +136,10 @@ func (l *LanguageService) tryGetGeneratedPosition(
 }
 
 func (l *LanguageService) tryGetGeneratedPositionWorker(
-	fileName string,
+	fileName tspath.RootedFilePath,
 	position core.TextPos,
 ) *sourcemap.DocumentPosition {
-	if tspath.IsDeclarationFileName(fileName) {
+	if fileName.IsDeclarationFile() {
 		return nil
 	}
 
@@ -115,7 +148,7 @@ func (l *LanguageService) tryGetGeneratedPositionWorker(
 		return nil
 	}
 
-	path := l.toPath(fileName)
+	path := program.PathKeyForFileName(fileName)
 	// If this is source file of project reference source (instead of redirect) there is no generated position
 	if program.IsSourceFromProjectReference(path) {
 		return nil

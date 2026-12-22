@@ -15,6 +15,7 @@ import (
 	"github.com/buke/typescript-go-internal/v7/pkg/lsp/lsproto"
 	"github.com/buke/typescript-go-internal/v7/pkg/project"
 	"github.com/buke/typescript-go-internal/v7/pkg/testutil/autoimporttestutil"
+	"github.com/buke/typescript-go-internal/v7/pkg/testutil/contentmappertest"
 	"github.com/buke/typescript-go-internal/v7/pkg/testutil/projecttestutil"
 	"github.com/buke/typescript-go-internal/v7/pkg/tspath"
 	"github.com/buke/typescript-go-internal/v7/pkg/vfs/vfstest"
@@ -76,9 +77,9 @@ func TestRegistryLifecycle(t *testing.T) {
 		projectBucket := singleBucket(t, stats.ProjectBuckets)
 		nodeModulesBucket := singleBucket(t, stats.NodeModulesBuckets)
 		assert.Equal(t, projectBucket.State.Dirty(), true)
-		assert.Equal(t, projectBucket.State.DirtyFile(), utils.ToPath(mainFile.FileName()))
+		assert.Equal(t, projectBucket.State.DirtyFile(), utils.PathKeyForPath(mainFile.FileName().AsPath()))
 		assert.Equal(t, nodeModulesBucket.State.Dirty(), false)
-		assert.Equal(t, nodeModulesBucket.State.DirtyFile(), tspath.Path(""))
+		assert.Equal(t, nodeModulesBucket.State.DirtyFile(), tspath.PathKey(""))
 
 		// Bucket should not recompute when requesting same file changed
 		_, err = session.GetCurrentLanguageServiceWithAutoImports(context.Background(), mainFile.URI())
@@ -86,7 +87,7 @@ func TestRegistryLifecycle(t *testing.T) {
 		stats = autoImportStats(t, session)
 		projectBucket = singleBucket(t, stats.ProjectBuckets)
 		assert.Equal(t, projectBucket.State.Dirty(), true)
-		assert.Equal(t, projectBucket.State.DirtyFile(), utils.ToPath(mainFile.FileName()))
+		assert.Equal(t, projectBucket.State.DirtyFile(), utils.PathKeyForPath(mainFile.FileName().AsPath()))
 
 		// Bucket should recompute when other file has changed
 		session.DidChangeFile(context.Background(), secondaryFile.URI(), 1, []lsproto.TextDocumentContentChangePartialOrWholeDocument{
@@ -188,14 +189,12 @@ export const bar = 2;`,
 	t.Run("node_modules buckets get deleted when no open files can reference them", func(t *testing.T) {
 		t.Parallel()
 		fixture := autoimporttestutil.SetupMonorepoLifecycleSession(t, autoimporttestutil.MonorepoSetupConfig{
-			Root: monorepoProjectRoot,
-			MonorepoPackageTemplate: autoimporttestutil.MonorepoPackageTemplate{
-				Name:            "monorepo",
-				NodeModuleNames: []string{"pkg-root"},
-			},
+			Root:            monorepoProjectRoot,
+			Name:            "monorepo",
+			NodeModuleNames: []string{"pkg-root"},
 			Packages: []autoimporttestutil.MonorepoPackageConfig{
-				{FileCount: 1, MonorepoPackageTemplate: autoimporttestutil.MonorepoPackageTemplate{Name: "package-a", NodeModuleNames: []string{"pkg-a"}}},
-				{FileCount: 1, MonorepoPackageTemplate: autoimporttestutil.MonorepoPackageTemplate{Name: "package-b", NodeModuleNames: []string{"pkg-b"}}},
+				{FileCount: 1, Name: "package-a", NodeModuleNames: []string{"pkg-a"}},
+				{FileCount: 1, Name: "package-b", NodeModuleNames: []string{"pkg-b"}},
 			},
 		})
 		session := fixture.Session()
@@ -249,17 +248,17 @@ export const bar = 2;`,
 		snapshot := session.Snapshot()
 		defaultProject := snapshot.GetDefaultProject(mainFile.URI())
 		assert.Assert(t, defaultProject != nil)
-		projectPath := defaultProject.ConfigFilePath()
-		assert.Assert(t, snapshot.AutoImportRegistry().IsPreparedForImportingFile(mainFile.FileName(), projectPath, preferences))
+		projectID := defaultProject.ID()
+		assert.Assert(t, snapshot.AutoImportRegistry().IsPreparedForImportingFile(mainFile.FileName(), projectID, preferences))
 		assert.Equal(t, len(autoImportStats(t, session).NodeModulesBuckets), 1)
 
 		// Simulate the user deleting node_modules: remove the directory from disk
 		// and notify the session of the deletion, which marks the node_modules
 		// bucket dirty.
-		nodeModulesDir := tspath.CombinePaths(project.Root(), "node_modules")
-		assert.NilError(t, sessionUtils.FS().Remove(nodeModulesDir))
+		nodeModulesDir := project.Root().ResolveDirectory("node_modules")
+		assert.NilError(t, sessionUtils.FS().Remove(nodeModulesDir.AsPath()))
 		session.DidChangeWatchedFiles(ctx, []*lsproto.FileEvent{
-			{Type: lsproto.FileChangeTypeDeleted, Uri: lsconv.FileNameToDocumentURI(nodeModulesDir)},
+			{Type: lsproto.FileChangeTypeDeleted, Uri: lsconv.PathToDocumentURI(nodeModulesDir.AsPath())},
 		})
 
 		// Re-preparing auto-imports must succeed and leave the registry prepared.
@@ -270,7 +269,7 @@ export const bar = 2;`,
 		assert.NilError(t, err)
 
 		snapshot = session.Snapshot()
-		assert.Assert(t, snapshot.AutoImportRegistry().IsPreparedForImportingFile(mainFile.FileName(), projectPath, preferences),
+		assert.Assert(t, snapshot.AutoImportRegistry().IsPreparedForImportingFile(mainFile.FileName(), projectID, preferences),
 			"registry should be prepared after node_modules is deleted")
 		// The node_modules bucket should be removed entirely, not left behind as an
 		// empty bucket.
@@ -298,25 +297,25 @@ export const bar = 2;`,
 		snapshot := session.Snapshot()
 		defaultProject := snapshot.GetDefaultProject(mainFile.URI())
 		assert.Assert(t, defaultProject != nil)
-		projectPath := defaultProject.ConfigFilePath()
+		projectID := defaultProject.ID()
 		assert.Equal(t, len(autoImportStats(t, session).NodeModulesBuckets), 1)
 
 		// In a single changeset, edit package.json AND delete node_modules. The
 		// package.json change must not prevent the now-missing node_modules bucket
 		// from being removed.
 		assert.NilError(t, sessionUtils.FS().WriteFile(packageJSON.FileName(), `{"name": "app", "dependencies": {}}`))
-		nodeModulesDir := tspath.CombinePaths(project.Root(), "node_modules")
-		assert.NilError(t, sessionUtils.FS().Remove(nodeModulesDir))
+		nodeModulesDir := project.Root().ResolveDirectory("node_modules")
+		assert.NilError(t, sessionUtils.FS().Remove(nodeModulesDir.AsPath()))
 		session.DidChangeWatchedFiles(ctx, []*lsproto.FileEvent{
 			{Type: lsproto.FileChangeTypeChanged, Uri: packageJSON.URI()},
-			{Type: lsproto.FileChangeTypeDeleted, Uri: lsconv.FileNameToDocumentURI(nodeModulesDir)},
+			{Type: lsproto.FileChangeTypeDeleted, Uri: lsconv.PathToDocumentURI(nodeModulesDir.AsPath())},
 		})
 
 		_, err = session.GetCurrentLanguageServiceWithAutoImports(ctx, mainFile.URI())
 		assert.NilError(t, err)
 
 		snapshot = session.Snapshot()
-		assert.Assert(t, snapshot.AutoImportRegistry().IsPreparedForImportingFile(mainFile.FileName(), projectPath, preferences))
+		assert.Assert(t, snapshot.AutoImportRegistry().IsPreparedForImportingFile(mainFile.FileName(), projectID, preferences))
 		assert.Equal(t, len(autoImportStats(t, session).NodeModulesBuckets), 0)
 	})
 
@@ -337,11 +336,11 @@ export const bar = 2;`,
 
 		// Delete just the package directory, leaving node_modules itself in place. The
 		// package's files are read transiently by the registry, so they are never tracked
-		// in diskFiles/diskDirectories; only the directory deletion event is reported, and
+		// in cacheFiles/cacheDirectories; only the directory deletion event is reported, and
 		// it must survive snapshotfs filtering to invalidate the bucket.
-		assert.NilError(t, sessionUtils.FS().Remove(nodePackage.Directory))
+		assert.NilError(t, sessionUtils.FS().Remove(nodePackage.Directory.AsPath()))
 		session.DidChangeWatchedFiles(ctx, []*lsproto.FileEvent{
-			{Type: lsproto.FileChangeTypeDeleted, Uri: lsconv.FileNameToDocumentURI(nodePackage.Directory)},
+			{Type: lsproto.FileChangeTypeDeleted, Uri: lsconv.PathToDocumentURI(nodePackage.Directory.AsPath())},
 		})
 
 		_, err = session.GetCurrentLanguageServiceWithAutoImports(ctx, mainFile.URI())
@@ -357,19 +356,15 @@ export const bar = 2;`,
 		packageAIndex := tspath.CombinePaths(packageADir, "index.js")
 
 		fixture := autoimporttestutil.SetupMonorepoLifecycleSession(t, autoimporttestutil.MonorepoSetupConfig{
-			Root: monorepoRoot,
-			MonorepoPackageTemplate: autoimporttestutil.MonorepoPackageTemplate{
-				Name:            "monorepo",
-				NodeModuleNames: []string{"pkg1", "pkg2", "pkg3"},
-				DependencyNames: []string{"pkg1"},
-			},
+			Root:            monorepoRoot,
+			Name:            "monorepo",
+			NodeModuleNames: []string{"pkg1", "pkg2", "pkg3"},
+			DependencyNames: []string{"pkg1"},
 			Packages: []autoimporttestutil.MonorepoPackageConfig{
 				{
-					FileCount: 0,
-					MonorepoPackageTemplate: autoimporttestutil.MonorepoPackageTemplate{
-						Name:            "a",
-						DependencyNames: []string{"pkg1", "pkg2"},
-					},
+					FileCount:       0,
+					Name:            "a",
+					DependencyNames: []string{"pkg1", "pkg2"},
 				},
 			},
 			ExtraFiles: []autoimporttestutil.TextFileSpec{
@@ -433,29 +428,23 @@ export const bar = 2;`,
 
 		fixture := autoimporttestutil.SetupMonorepoLifecycleSession(t, autoimporttestutil.MonorepoSetupConfig{
 			Root: monorepoRoot,
-			MonorepoPackageTemplate: autoimporttestutil.MonorepoPackageTemplate{
-				Name: "monorepo",
-				// Both pkg-listed and pkg-unlisted exist in node_modules
-				NodeModuleNames: []string{"pkg-listed", "pkg-unlisted"},
-				// But only pkg-listed is in the root package.json dependencies
-				DependencyNames: []string{"pkg-listed"},
-			},
+			Name: "monorepo",
+			// Both pkg-listed and pkg-unlisted exist in node_modules
+			NodeModuleNames: []string{"pkg-listed", "pkg-unlisted"},
+			// But only pkg-listed is in the root package.json dependencies
+			DependencyNames: []string{"pkg-listed"},
 			Packages: []autoimporttestutil.MonorepoPackageConfig{
 				{
 					FileCount: 0,
-					MonorepoPackageTemplate: autoimporttestutil.MonorepoPackageTemplate{
-						Name: "a",
-						// package-a only lists pkg-listed in its package.json
-						DependencyNames: []string{"pkg-listed"},
-					},
+					Name:      "a",
+					// package-a only lists pkg-listed in its package.json
+					DependencyNames: []string{"pkg-listed"},
 				},
 				{
 					FileCount: 0,
-					MonorepoPackageTemplate: autoimporttestutil.MonorepoPackageTemplate{
-						Name: "b",
-						// package-b also only lists pkg-listed in its package.json
-						DependencyNames: []string{"pkg-listed"},
-					},
+					Name:      "b",
+					// package-b also only lists pkg-listed in its package.json
+					DependencyNames: []string{"pkg-listed"},
 				},
 			},
 			ExtraFiles: []autoimporttestutil.TextFileSpec{
@@ -572,7 +561,7 @@ export declare const otherValue: string;`,
 		ctx := context.Background()
 
 		// Open project-a's index file and get initial auto-imports
-		projectAURI := lsconv.FileNameToDocumentURI(projectAIndex)
+		projectAURI := lsconv.FileNameToDocumentURI(tspath.RootedFilePathFromAbsolute(projectAIndex))
 		projectAContent := files[projectAIndex].(string)
 		session.DidOpenFile(ctx, projectAURI, 1, projectAContent, lsproto.LanguageKindTypeScript)
 		_, err := session.GetCurrentLanguageServiceWithAutoImports(ctx, projectAURI)
@@ -586,7 +575,7 @@ export declare const otherValue: string;`,
 		assert.Assert(t, initialFileCount > 0, "bucket should have files initially")
 
 		// Open project-b's source file
-		projectBURI := lsconv.FileNameToDocumentURI(projectBSrcIndex)
+		projectBURI := lsconv.FileNameToDocumentURI(tspath.RootedFilePathFromAbsolute(projectBSrcIndex))
 		projectBContent := files[projectBSrcIndex].(string)
 		session.DidOpenFile(ctx, projectBURI, 1, projectBContent, lsproto.LanguageKindTypeScript)
 
@@ -699,7 +688,7 @@ export declare const otherValue: string;`,
 		}
 
 		session, _ := projecttestutil.SetupWithOptions(files, &project.SessionOptions{
-			CurrentDirectory:       monorepoRoot,
+			CurrentDirectory:       tspath.RootedDirectoryPathFromNormalized(monorepoRoot),
 			DefaultLibraryPath:     bundled.LibPath(),
 			PositionEncoding:       lsproto.PositionEncodingKindUTF8,
 			WatchEnabled:           true,
@@ -710,7 +699,7 @@ export declare const otherValue: string;`,
 		ctx := context.Background()
 
 		// Open project-a's index file and build auto-imports
-		projectAURI := lsconv.FileNameToDocumentURI(projectAIndex)
+		projectAURI := lsconv.FileNameToDocumentURI(tspath.RootedFilePathFromAbsolute(projectAIndex))
 		projectAContent := files[projectAIndex].(string)
 		session.DidOpenFile(ctx, projectAURI, 1, projectAContent, lsproto.LanguageKindTypeScript)
 		_, err := session.GetCurrentLanguageServiceWithAutoImports(ctx, projectAURI)
@@ -722,7 +711,7 @@ export declare const otherValue: string;`,
 		assert.Equal(t, nodeModulesBucket.State.Dirty(), false, "bucket should be clean initially")
 
 		// Modify project-b's source file (local workspace package)
-		projectBURI := lsconv.FileNameToDocumentURI(projectBSrcIndex)
+		projectBURI := lsconv.FileNameToDocumentURI(tspath.RootedFilePathFromAbsolute(projectBSrcIndex))
 		projectBContent := files[projectBSrcIndex].(string)
 		session.DidOpenFile(ctx, projectBURI, 1, projectBContent, lsproto.LanguageKindTypeScript)
 		session.DidChangeFile(ctx, projectBURI, 2, []lsproto.TextDocumentContentChangePartialOrWholeDocument{
@@ -748,7 +737,7 @@ export declare const otherValue: string;`,
 		assert.Equal(t, nodeModulesBucket.State.Dirty(), false, "bucket should be clean after rebuild")
 
 		// Now modify other-pkg (pnpm registry package, realpath inside node_modules/.pnpm)
-		otherPkgURI := lsconv.FileNameToDocumentURI(otherPkgIndex)
+		otherPkgURI := lsconv.FileNameToDocumentURI(tspath.RootedFilePathFromAbsolute(otherPkgIndex))
 		otherPkgContent := files[otherPkgIndex].(string)
 		session.DidOpenFile(ctx, otherPkgURI, 1, otherPkgContent, lsproto.LanguageKindTypeScript)
 		session.DidChangeFile(ctx, otherPkgURI, 2, []lsproto.TextDocumentContentChangePartialOrWholeDocument{
@@ -780,6 +769,65 @@ export declare const otherValue: string;`,
 		}
 	})
 
+	t.Run("circular workspace symlinks do not exclude local project files", func(t *testing.T) {
+		t.Parallel()
+
+		monorepoRoot := "/home/src/circular-workspaces"
+		packageADir := tspath.CombinePaths(monorepoRoot, "packages", "pkg-a")
+		packageBDir := tspath.CombinePaths(monorepoRoot, "packages", "pkg-b")
+		consumerA := tspath.CombinePaths(packageADir, "consumer.ts")
+		helperA := tspath.CombinePaths(packageADir, "helper.ts")
+
+		files := map[string]any{
+			tspath.CombinePaths(packageADir, "tsconfig.json"): `{
+				"compilerOptions": {
+					"module": "esnext",
+					"strict": true
+				}
+			}`,
+			tspath.CombinePaths(packageADir, "package.json"): `{
+				"name": "pkg-a",
+				"dependencies": { "pkg-b": "*" }
+			}`,
+			tspath.CombinePaths(packageADir, "index.ts"): `import { b } from "pkg-b";
+export const a = b;
+`,
+			consumerA: `export const usesHelper = uniqueHelperValueFromHelperA;
+`,
+			helperA: `export const uniqueHelperValueFromHelperA = 1;
+`,
+			tspath.CombinePaths(packageBDir, "tsconfig.json"): `{
+				"compilerOptions": {
+					"module": "esnext",
+					"strict": true
+				}
+			}`,
+			tspath.CombinePaths(packageBDir, "package.json"): `{
+				"name": "pkg-b",
+				"dependencies": { "pkg-a": "*" }
+			}`,
+			tspath.CombinePaths(packageBDir, "index.ts"): `import { a } from "pkg-a";
+export const b = a;
+`,
+			// Circular workspace links
+			tspath.CombinePaths(packageADir, "node_modules", "pkg-b"): vfstest.Symlink(packageBDir),
+			tspath.CombinePaths(packageBDir, "node_modules", "pkg-a"): vfstest.Symlink(packageADir),
+		}
+
+		session, _ := projecttestutil.Setup(files)
+		t.Cleanup(session.Close)
+		ctx := context.Background()
+		consumerAURI := lsconv.FileNameToDocumentURI(tspath.RootedFilePathFromAbsolute(consumerA))
+		session.DidOpenFile(ctx, consumerAURI, 1, files[consumerA].(string), lsproto.LanguageKindTypeScript)
+
+		_, err := session.GetCurrentLanguageServiceWithAutoImports(ctx, consumerAURI)
+		assert.NilError(t, err)
+
+		stats := autoImportStats(t, session)
+		projectBucket := singleBucket(t, stats.ProjectBuckets)
+		assert.Equal(t, 3, projectBucket.FileCount, "expected all pkg-a project files despite circular workspace symlinks")
+	})
+
 	t.Run("changed fileExcludePatterns triggers bucket rebuild", func(t *testing.T) {
 		t.Parallel()
 		fixture := autoimporttestutil.SetupLifecycleSession(t, lifecycleProjectRoot, 1)
@@ -805,11 +853,11 @@ export declare const otherValue: string;`,
 		snapshot := session.Snapshot()
 		defaultProject := snapshot.GetDefaultProject(mainFile.URI())
 		assert.Assert(t, defaultProject != nil)
-		projectPath := defaultProject.ConfigFilePath()
+		projectID := defaultProject.ID()
 		preferences := lsutil.NewDefaultUserPreferences()
 		preferences.IncludeCompletionsForModuleExports = core.TSTrue
 		preferences.IncludeCompletionsForImportStatements = core.TSTrue
-		isPrepared := snapshot.AutoImportRegistry().IsPreparedForImportingFile(mainFile.FileName(), projectPath, preferences)
+		isPrepared := snapshot.AutoImportRegistry().IsPreparedForImportingFile(mainFile.FileName(), projectID, preferences)
 		assert.Assert(t, isPrepared)
 
 		// Change the file exclude patterns preference
@@ -821,7 +869,7 @@ export declare const otherValue: string;`,
 
 		// IsPreparedForImportingFile should return false since exclude patterns changed
 		snapshot2 := session.Snapshot()
-		isPrepared2 := snapshot2.AutoImportRegistry().IsPreparedForImportingFile(mainFile.FileName(), projectPath, newPreferences)
+		isPrepared2 := snapshot2.AutoImportRegistry().IsPreparedForImportingFile(mainFile.FileName(), projectID, newPreferences)
 		assert.Assert(t, !isPrepared2)
 
 		// After GetCurrentLanguageServiceWithAutoImports, buckets should be rebuilt
@@ -830,7 +878,7 @@ export declare const otherValue: string;`,
 
 		// IsPreparedForImportingFile should return true now that buckets are rebuilt
 		snapshot3 := session.Snapshot()
-		isPrepared3 := snapshot3.AutoImportRegistry().IsPreparedForImportingFile(mainFile.FileName(), projectPath, newPreferences)
+		isPrepared3 := snapshot3.AutoImportRegistry().IsPreparedForImportingFile(mainFile.FileName(), projectID, newPreferences)
 		assert.Assert(t, isPrepared3, "IsPreparedForImportingFile should return true after bucket rebuild with new fileExcludePatterns")
 	})
 
@@ -883,7 +931,7 @@ export declare const otherValue: string;`,
 		t.Cleanup(session.Close)
 
 		ctx := context.Background()
-		appURI := lsconv.FileNameToDocumentURI(appIndex)
+		appURI := lsconv.FileNameToDocumentURI(tspath.RootedFilePathFromAbsolute(appIndex))
 		session.DidOpenFile(ctx, appURI, 1, files[appIndex].(string), lsproto.LanguageKindTypeScript)
 
 		_, err := session.GetCurrentLanguageServiceWithAutoImports(ctx, appURI)
@@ -893,6 +941,53 @@ export declare const otherValue: string;`,
 		assert.Equal(t, len(stats.NodeModulesBuckets), 2, "expected both app and repo node_modules buckets")
 		assert.Equal(t, stats.UniquePackageCount, 1, "expected one unique package after realpath dedup")
 	})
+}
+
+func TestContentMappedNodeModulesFileUsesProjectBucket(t *testing.T) {
+	t.Parallel()
+	if !bundled.Embedded {
+		t.Skip("bundled files are not embedded")
+	}
+
+	files := map[string]any{
+		"/home/project/tsconfig.json": `{
+			"compilerOptions": { "module": "esnext", "moduleResolution": "bundler", "strict": true, "skipLibCheck": true },
+			"contentMappers": [ { "package": "mapper", "extensions": [".vue"] } ]
+		}`,
+		"/home/project/node_modules/mapper/package.json": contentmappertest.PackageJSON(contentmappertest.ComponentMapper),
+		"/home/project/node_modules/profile-package/ProfileCard.vue": `<component name="ProfileCard">
+<script lang="ts">
+export const profileTitle = "Profile";
+</script>`,
+		"/home/project/node_modules/profile-package/HiddenCard.vue": `<component name="HiddenCard">
+<script lang="ts">
+export const hiddenTitle = "Hidden";
+</script>`,
+		"/home/project/node_modules/profile-package/ordinary.ts": `export const ordinary = true;`,
+		"/home/project/load.ts": `import "profile-package/ProfileCard.vue";
+import "profile-package/ordinary";`,
+		"/home/project/main.ts": `profileTitle;`,
+	}
+	init, _ := projecttestutil.GetSessionInitOptions(files, &project.SessionOptions{
+		CurrentDirectory:   "/home/project",
+		DefaultLibraryPath: bundled.LibPath(),
+		TypingsLocation:    projecttestutil.TestTypingsLocation,
+		PositionEncoding:   lsproto.PositionEncodingKindUTF8,
+		RunExternalCode:    true,
+	}, nil)
+	init.Spawner = contentmappertest.NewSpawner()
+	session := project.NewSession(init)
+	defer session.Close()
+
+	ctx := context.Background()
+	mainURI := lsproto.DocumentUri("file:///home/project/main.ts")
+	session.DidOpenFile(ctx, mainURI, 1, files["/home/project/main.ts"].(string), lsproto.LanguageKindTypeScript)
+	_, err := session.GetCurrentLanguageServiceWithAutoImports(ctx, mainURI)
+	assert.NilError(t, err)
+	session.WaitForBackgroundTasks()
+
+	projectBucket := singleBucket(t, autoImportStats(t, session).ProjectBuckets)
+	assert.Equal(t, projectBucket.FileCount, 3, "expected the two project roots and referenced mapped package file")
 }
 
 func TestHiddenDirectoriesInNodeModules(t *testing.T) {
@@ -909,7 +1004,7 @@ func TestHiddenDirectoriesInNodeModules(t *testing.T) {
 		//    a name/version, so PackageId is empty
 		// 6. collectPackageNames falls through to GetPackageNameFromDirectory, which
 		//    extracts ".yarn-store" from the realpath after /node_modules/
-		// See https://github.com/microsoft/typescript-go/issues/2780
+		// See https://github.com/microsoft/TypeScript/tsc/issues/2780
 		t.Parallel()
 		projectRoot := "/home/src/fuse-project"
 		storeDir := projectRoot + "/node_modules/.yarn-store"
@@ -1075,9 +1170,9 @@ func TestAutoImportEntrypointDirectorySearch(t *testing.T) {
 		snapshot := session.Snapshot()
 		defaultProject := snapshot.GetDefaultProject(indexURI)
 		assert.Assert(t, defaultProject != nil)
-		projectPath := defaultProject.ConfigFilePath()
+		projectID := defaultProject.ID()
 		isPrepared := snapshot.AutoImportRegistry().IsPreparedForImportingFile(
-			projectRoot+"/index.ts", projectPath, prefs,
+			tspath.RootedFilePathFromNormalized(projectRoot+"/index.ts"), projectID, prefs,
 		)
 		assert.Assert(t, !isPrepared, "registry should not be prepared after preference change")
 
@@ -1129,6 +1224,41 @@ const (
 	monorepoProjectRoot  = "/home/src/autoimport-monorepo"
 )
 
+func TestUpdateIndexesConcurrentMapSafety(t *testing.T) {
+	t.Parallel()
+	const projectRoot = "/home/src/autoimport-fallback-race"
+	const packageCount = 40
+
+	files := map[string]any{
+		projectRoot + "/tsconfig.json": `{
+			"compilerOptions": { "module": "esnext", "target": "esnext", "strict": true }
+		}`,
+		projectRoot + "/index.ts": "export {};\n",
+	}
+	for i := range packageCount {
+		pkgDir := fmt.Sprintf("%s/node_modules/pkg%d", projectRoot, i)
+		files[pkgDir+"/package.json"] = fmt.Sprintf(`{"name":"pkg%d","version":"1.0.0","main":"index.js"}`, i)
+		files[pkgDir+"/index.js"] = "module.exports = {};\n"
+		typesDir := fmt.Sprintf("%s/node_modules/@types/pkg%d", projectRoot, i)
+		files[typesDir+"/package.json"] = fmt.Sprintf(`{"name":"@types/pkg%d","version":"1.0.0","types":"index.d.ts"}`, i)
+		files[typesDir+"/index.d.ts"] = fmt.Sprintf("export declare const foo%d: number;\n", i)
+	}
+
+	session, _ := projecttestutil.Setup(files)
+	t.Cleanup(session.Close)
+
+	ctx := context.Background()
+	indexURI := lsproto.DocumentUri("file://" + projectRoot + "/index.ts")
+	session.DidOpenFile(ctx, indexURI, 1, "export {};\n", lsproto.LanguageKindTypeScript)
+
+	_, err := session.GetCurrentLanguageServiceWithAutoImports(ctx, indexURI)
+	assert.NilError(t, err)
+
+	stats := autoImportStats(t, session)
+	nodeModulesBucket := singleBucket(t, stats.NodeModulesBuckets)
+	assert.Equal(t, nodeModulesBucket.ExportCount, packageCount)
+}
+
 func autoImportStats(t *testing.T, session *project.Session) *autoimport.CacheStats {
 	t.Helper()
 	snapshot := session.Snapshot()
@@ -1145,4 +1275,33 @@ func singleBucket(t *testing.T, buckets []autoimport.BucketStats) autoimport.Buc
 		t.Fatalf("expected 1 bucket, got %d", len(buckets))
 	}
 	return buckets[0]
+}
+
+func TestUnsavedExportAfterAutoImportsComputed(t *testing.T) {
+	t.Parallel()
+	root := "/home/src/proj"
+	files := map[string]any{
+		root + "/exporter.ts":   "",
+		root + "/tsconfig.json": `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true,"noEmit":true},"include":["*.ts"]}`,
+	}
+	session, _ := projecttestutil.Setup(files)
+	t.Cleanup(session.Close)
+	ctx := context.Background()
+	importer := lsproto.DocumentUri("file://" + root + "/importer.ts")
+	exporter := lsproto.DocumentUri("file://" + root + "/exporter.ts")
+
+	session.DidOpenFile(ctx, importer, 1, "export {};", lsproto.LanguageKindTypeScript)
+	_, err := session.GetCurrentLanguageServiceWithAutoImports(ctx, importer)
+	assert.NilError(t, err)
+	session.DidCloseFile(ctx, importer)
+
+	session.DidOpenFile(ctx, exporter, 1, "export function unsavedFn() {}", lsproto.LanguageKindTypeScript)
+	_, err = session.GetLanguageService(ctx, exporter)
+	assert.NilError(t, err)
+	session.DidOpenFile(ctx, importer, 1, "unsavedFn;", lsproto.LanguageKindTypeScript)
+	_, err = session.GetCurrentLanguageServiceWithAutoImports(ctx, importer)
+	assert.NilError(t, err)
+	stats := autoImportStats(t, session)
+	bucket := singleBucket(t, stats.ProjectBuckets)
+	assert.Assert(t, bucket.ExportCount > 0, "exporter.ts exports should be indexed: %+v", bucket)
 }

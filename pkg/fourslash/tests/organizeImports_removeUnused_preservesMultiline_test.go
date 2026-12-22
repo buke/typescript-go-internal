@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/buke/typescript-go-internal/v7/pkg/fourslash"
+	"github.com/buke/typescript-go-internal/v7/pkg/ls/lsutil"
 	"github.com/buke/typescript-go-internal/v7/pkg/lsp/lsproto"
 	"github.com/buke/typescript-go-internal/v7/pkg/testutil"
 )
@@ -29,7 +30,7 @@ export { a, b, c };`
 } from "module";
 
 export { a, b, c };`,
-		lsproto.CodeActionKindSourceRemoveUnusedImports,
+		lsproto.CodeActionKindSourceRemoveUnusedImportsTs,
 		nil,
 	)
 }
@@ -54,7 +55,33 @@ export { a, c };`
 } from "module";
 
 export { a, c };`,
-		lsproto.CodeActionKindSourceRemoveUnusedImports,
+		lsproto.CodeActionKindSourceRemoveUnusedImportsTs,
 		nil,
+	)
+}
+
+func TestOrganizeImports_removeUnusedUsesLanguageServiceFormatOptions(t *testing.T) {
+	t.Parallel()
+	defer testutil.RecoverAndFail(t, "Panic on fourslash test")
+	const content = `import {
+    a,
+    b,
+    c,
+} from "module";
+
+export { a, c };`
+	f, done := fourslash.NewFourslash(t, nil /*capabilities*/, content)
+	defer done()
+	preferences := lsutil.ParseUserPreferences(map[string]any{
+		"editor": map[string]any{
+			"tabSize":      2,
+			"insertSpaces": false,
+		},
+	})
+	f.VerifyOrganizeImports(
+		t,
+		"import {\n\ta,\n\tc\n} from \"module\";\n\nexport { a, c };",
+		lsproto.CodeActionKindSourceRemoveUnusedImportsTs,
+		&preferences,
 	)
 }

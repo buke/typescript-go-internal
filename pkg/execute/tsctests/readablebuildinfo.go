@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/buke/typescript-go-internal/v7/pkg/ast"
 	"github.com/buke/typescript-go-internal/v7/pkg/collections"
 	"github.com/buke/typescript-go-internal/v7/pkg/core"
 	"github.com/buke/typescript-go-internal/v7/pkg/diagnostics"
@@ -57,19 +58,27 @@ type readableBuildInfoFileInfo struct {
 
 type readableBuildInfoDiagnostic struct {
 	// incrementalBuildInfoFileId if it is for a File thats other than its stored for
-	File               string                         `json:"file,omitzero"`
-	NoFile             bool                           `json:"noFile,omitzero"`
-	Pos                int                            `json:"pos,omitzero"`
-	End                int                            `json:"end,omitzero"`
-	Code               int32                          `json:"code,omitzero"`
-	Category           diagnostics.Category           `json:"category,omitzero"`
-	MessageKey         diagnostics.Key                `json:"messageKey,omitzero"`
-	MessageArgs        []string                       `json:"messageArgs,omitzero"`
-	MessageChain       []*readableBuildInfoDiagnostic `json:"messageChain,omitzero"`
-	RelatedInformation []*readableBuildInfoDiagnostic `json:"relatedInformation,omitzero"`
-	ReportsUnnecessary bool                           `json:"reportsUnnecessary,omitzero"`
-	ReportsDeprecated  bool                           `json:"reportsDeprecated,omitzero"`
-	SkippedOnNoEmit    bool                           `json:"skippedOnNoEmit,omitzero"`
+	File               string                           `json:"file,omitzero"`
+	NoFile             bool                             `json:"noFile,omitzero"`
+	Pos                int                              `json:"pos,omitzero"`
+	End                int                              `json:"end,omitzero"`
+	Code               int32                            `json:"code,omitzero"`
+	Category           diagnostics.Category             `json:"category,omitzero"`
+	MessageKey         diagnostics.Key                  `json:"messageKey,omitzero"`
+	MessageArgs        []string                         `json:"messageArgs,omitzero"`
+	MessageChain       []*readableBuildInfoDiagnostic   `json:"messageChain,omitzero"`
+	RelatedInformation []*readableBuildInfoDiagnostic   `json:"relatedInformation,omitzero"`
+	ReportsUnnecessary bool                             `json:"reportsUnnecessary,omitzero"`
+	ReportsDeprecated  bool                             `json:"reportsDeprecated,omitzero"`
+	SkippedOnNoEmit    bool                             `json:"skippedOnNoEmit,omitzero"`
+	RepopulateInfo     *readableBuildInfoRepopulateInfo `json:"repopulateInfo,omitzero"`
+}
+
+type readableBuildInfoRepopulateInfo struct {
+	Kind            ast.RepopulateDiagnosticKind `json:"kind"`
+	ModuleReference string                       `json:"moduleReference,omitzero"`
+	Mode            core.ResolutionMode          `json:"mode,omitzero"`
+	PackageName     string                       `json:"packageName,omitzero"`
 }
 
 type readableBuildInfoDiagnosticsOfFile struct {
@@ -212,13 +221,15 @@ func toReadableBuildInfo(buildInfo *incremental.BuildInfo, buildInfoText string)
 		Version:              buildInfo.Version,
 		Errors:               buildInfo.Errors,
 		CheckPending:         buildInfo.CheckPending,
-		FileNames:            buildInfo.FileNames,
-		Options:              buildInfo.Options,
-		LatestChangedDtsFile: buildInfo.LatestChangedDtsFile,
+		FileNames:            buildInfoPathsAsStrings(buildInfo.FileNames),
+		LatestChangedDtsFile: buildInfo.LatestChangedDtsFile.AsString(),
 		SemanticErrors:       buildInfo.SemanticErrors,
-		PackageJsons:         buildInfo.PackageJsons,
-		MissingPackageJsons:  buildInfo.MissingPackageJsons,
+		PackageJsons:         buildInfoPathsAsStrings(buildInfo.PackageJsons),
+		MissingPackageJsons:  buildInfoPathsAsStrings(buildInfo.MissingPackageJsons),
 		Size:                 len(buildInfoText),
+	}
+	if buildInfo.Options != nil {
+		readable.Options = &buildInfo.Options.OrderedMap
 	}
 	readable.setFileInfos()
 	readable.setRoot()
@@ -237,8 +248,12 @@ func toReadableBuildInfo(buildInfo *incremental.BuildInfo, buildInfoText string)
 	return string(contents)
 }
 
+func buildInfoPathsAsStrings(paths []incremental.BuildInfoPath) []string {
+	return core.Map(paths, incremental.BuildInfoPath.AsString)
+}
+
 func (r *readableBuildInfo) toFilePath(fileId incremental.BuildInfoFileId) string {
-	return r.buildInfo.FileNames[fileId-1]
+	return r.buildInfo.FileNames[fileId-1].AsString()
 }
 
 func (r *readableBuildInfo) toFilePathSet(fileIdListId incremental.BuildInfoFileIdListId) []string {
@@ -265,8 +280,21 @@ func (r *readableBuildInfo) toReadableBuildInfoDiagnostic(diagnostics []*increme
 			ReportsUnnecessary: d.ReportsUnnecessary,
 			ReportsDeprecated:  d.ReportsDeprecated,
 			SkippedOnNoEmit:    d.SkippedOnNoEmit,
+			RepopulateInfo:     toReadableBuildInfoRepopulateInfo(d.RepopulateInfo),
 		}
 	})
+}
+
+func toReadableBuildInfoRepopulateInfo(info *incremental.BuildInfoRepopulateInfo) *readableBuildInfoRepopulateInfo {
+	if info == nil {
+		return nil
+	}
+	return &readableBuildInfoRepopulateInfo{
+		Kind:            info.Kind,
+		ModuleReference: info.ModuleReference,
+		Mode:            info.Mode,
+		PackageName:     info.PackageName,
+	}
 }
 
 func (r *readableBuildInfo) toReadableBuildInfoDiagnosticsOfFile(diagnostics *incremental.BuildInfoDiagnosticsOfFile) *readableBuildInfoDiagnosticsOfFile {
@@ -298,7 +326,7 @@ func (r *readableBuildInfo) setRoot() {
 	r.Root = core.Map(r.buildInfo.Root, func(original *incremental.BuildInfoRoot) *readableBuildInfoRoot {
 		var files []string
 		if original.NonIncremental != "" {
-			files = []string{original.NonIncremental}
+			files = []string{original.NonIncremental.AsString()}
 		} else if original.End == 0 {
 			files = []string{r.toFilePath(original.Start)}
 		} else {
